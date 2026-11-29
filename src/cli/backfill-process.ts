@@ -1,6 +1,5 @@
 import { closeDb } from "../db/client.js";
-import { runDailyBatchWorkerPool } from "../services/backfill.service.js";
-import { getDailyQuotaStatus } from "../services/quota.service.js";
+import { getBackfillProgressStatus, runDailyBatchWorkerPool } from "../services/backfill.service.js";
 
 function parseArg(flag: string): string | undefined {
   const idx = process.argv.indexOf(flag);
@@ -29,6 +28,14 @@ async function main() {
   const cleanupAudio = hasFlag("--cleanup-audio");
   const dryRun = hasFlag("--dry-run");
   const order = parseArg("--order") === "oldest" ? "oldest" : "newest";
+  const maxAudioSeconds = parsePositiveInt("--max-audio-seconds");
+  const reserveAudioSeconds = parseArg("--reserve-audio-seconds") !== undefined
+    ? Number(parseArg("--reserve-audio-seconds"))
+    : undefined;
+  const reserveRequests = parseArg("--reserve-requests") !== undefined
+    ? Number(parseArg("--reserve-requests"))
+    : undefined;
+  const timeBudgetMs = parsePositiveInt("--time-budget-ms");
 
   const quotaOverrides = {
     dailyTranscriptions: parsePositiveInt("--daily-limit"),
@@ -38,13 +45,17 @@ async function main() {
   };
 
   if (hasFlag("--status-only")) {
-    const status = await getDailyQuotaStatus(quotaOverrides);
+    const status = await getBackfillProgressStatus({
+      ...quotaOverrides,
+      reserveAudioSeconds,
+      reserveRequests,
+    });
     console.log(JSON.stringify(status, null, 2));
     return;
   }
 
   console.log("=== SmartFlow Daily-Limited Batch Transcription & Analysis ===");
-  console.log(`Account:     ${account ?? "all active accounts"}`);
+  console.log(`Account:     ${account ?? "all active accounts (fair per-org split)"}`);
   console.log(`Batch size:  ${batchSize} | Workers: ${concurrency ?? "default (env)"} | Order: ${order}`);
   console.log(`Mode:        ${transcribeOnly ? "transcribe-only" : "transcribe + analyze"}${cleanupAudio ? " | cleanup-audio" : ""}${dryRun ? " | DRY RUN" : ""}`);
   console.log("");
@@ -58,17 +69,22 @@ async function main() {
     transcribeOnly,
     cleanupAudio,
     order,
+    maxAudioSeconds,
+    reserveAudioSeconds,
+    reserveRequests,
+    timeBudgetMs,
     quotaOverrides,
     dryRun,
     onItemComplete: (info) => {
+      const acc = info.account ? `[${info.account}] ` : "";
       if (info.status === "ok") {
         console.log(
-          `[${info.index}/${info.total}] OK ${info.callId} | tr=${info.transcribed ? "yes" : "cached"} an=${info.analyzed ? "yes" : "skip"} audio=${info.audioSeconds ?? "?"}s outcome=${info.outcome ?? "-"}`
+          `[${info.index}/${info.total}] ${acc}OK ${info.callId} | tr=${info.transcribed ? "yes" : "cached"} an=${info.analyzed ? "yes" : "skip"} audio=${info.audioSeconds ?? "?"}s outcome=${info.outcome ?? "-"}`
         );
       } else if (info.status === "skipped_quota") {
-        console.warn(`[${info.index}/${info.total}] QUOTA STOP ${info.callId}: ${info.error}`);
+        console.warn(`[${info.index}/${info.total}] ${acc}QUOTA STOP ${info.callId}: ${info.error}`);
       } else {
-        console.error(`[${info.index}/${info.total}] FAIL ${info.callId}: ${info.error}`);
+        console.error(`[${info.index}/${info.total}] ${acc}FAIL ${info.callId}: ${info.error}`);
       }
     },
   });
@@ -76,10 +92,11 @@ async function main() {
   console.log("\n=== Batch Summary ===");
   console.log(`Pending before:     ${result.totalPendingBefore}`);
   console.log(`Targeted in batch:  ${result.batchTargeted}`);
-  console.log(`Processed OK:       ${result.processed} (transcribed=${result.transcribed}, analyzed=${result.analyzed})`);
+  console.log(`Processed OK:       ${result.processed} (transcribed=${result.transcribed}, analyzed=${result.analyzed}, audio=${result.audioSecondsProcessed}s)`);
   console.log(`Failed:             ${result.failed}`);
   console.log(`Stopped by quota:   ${result.skippedQuota} (reason: ${result.stoppedReason})`);
   console.log(`Remaining pending:  ${result.remainingPending}`);
+  console.log(`Per-account:        ${JSON.stringify(result.perAccount)}`);
   console.log(`Duration:           ${(result.durationMs / 1000).toFixed(1)}s`);
   console.log("\n=== Daily Quota Status (Rolling 24h / 1h) ===");
   console.log(

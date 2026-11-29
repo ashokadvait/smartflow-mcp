@@ -41,6 +41,7 @@ import {
 } from "../services/account.service.js";
 import { askCallAnalytics } from "../services/ask-analytics.service.js";
 import { recordToolAudit } from "../services/audit.service.js";
+import { getBackfillProgressStatus, runDailyBatchWorkerPool } from "../services/backfill.service.js";
 import { getDailyQuotaStatus } from "../services/quota.service.js";
 import { generateFullDailyReport } from "../services/report.service.js";
 import { syncCallsWindow, upsertNormalizedCall } from "../services/sync.service.js";
@@ -478,6 +479,11 @@ export function buildApp() {
     return getDailyQuotaStatus();
   });
 
+  // Historical transcription backfill progress & ETA per organization
+  app.get("/api/v1/backfill/status", { preHandler: requireApiKey }, async () => {
+    return getBackfillProgressStatus();
+  });
+
   // Queue depths & health (observability; degrades gracefully in serverless without Redis)
   app.get("/api/v1/queues/status", { preHandler: requireApiKey }, async () => {
     if (process.env.VERCEL && !process.env.REDIS_URL) {
@@ -581,6 +587,10 @@ export function buildApp() {
         windowMinutes: z.coerce.number().int().min(5).max(1440).default(60),
         processLimit: z.coerce.number().int().min(0).max(20).default(10),
         timeBudgetMs: z.coerce.number().int().min(5000).max(240000).optional(),
+        transcribeOnly: z
+          .union([z.boolean(), z.enum(["true", "false"])])
+          .transform((v) => v === true || v === "true")
+          .default(false),
         sync: z
           .union([z.boolean(), z.enum(["true", "false"])])
           .transform((v) => v === true || v === "true")
@@ -590,6 +600,7 @@ export function buildApp() {
 
     const runInBackground = Boolean(process.env.VERCEL) && !params.sync;
     const effectiveTimeBudgetMs = params.timeBudgetMs ?? (runInBackground ? 180000 : 15000);
+    const cleanupAudio = Boolean(process.env.VERCEL) || env.CLEANUP_AUDIO_AFTER_TRANSCRIPTION;
 
     const executeCronSync = async () => {
       const toDate = new Date();
@@ -641,7 +652,11 @@ export function buildApp() {
 
       if (params.processLimit > 0 && tenantsToSync.length > 0) {
         const quota = await getDailyQuotaStatus();
-        if (!quota.canTranscribe || !quota.canAnalyze) {
+        const quotaBlocked = params.transcribeOnly
+          ? !quota.canTranscribe
+          : !quota.canTranscribe || !quota.canAnalyze;
+
+        if (quotaBlocked) {
           stoppedByQuota = true;
           logger.info({ reason: quota.blockedReason }, "Skipping cron inline processing: daily/hourly quota reached");
         } else {
@@ -652,21 +667,32 @@ export function buildApp() {
             .innerJoin(recordings, eq(recordings.callId, calls.id))
             .leftJoin(callAnalyses, eq(callAnalyses.callId, calls.id))
             .where(
-              and(
-                inArray(calls.tenantId, tenantIds),
-                eq(calls.status, "answered"),
-                sql`${recordings.status} != 'failed'`,
-                isNull(callAnalyses.id)
-              )
+              params.transcribeOnly
+                ? and(
+                    inArray(calls.tenantId, tenantIds),
+                    eq(calls.status, "answered"),
+                    sql`${recordings.status} != 'failed'`,
+                    sql`${recordings.status} != 'missing'`,
+                    sql`not exists (select 1 from transcripts t where t.call_id = ${calls.id} and t.status = 'completed')`
+                  )
+                : and(
+                    inArray(calls.tenantId, tenantIds),
+                    eq(calls.status, "answered"),
+                    sql`${recordings.status} != 'failed'`,
+                    sql`${recordings.status} != 'missing'`,
+                    isNull(callAnalyses.id)
+                  )
             )
             .orderBy(desc(calls.startedAt))
             .limit(100);
 
-          const maxByQuota = Math.min(
-            params.processLimit,
-            quota.transcriptions.remaining,
-            quota.analyses.remaining
-          );
+          const maxByQuota = params.transcribeOnly
+            ? Math.min(params.processLimit, quota.transcriptions.remaining)
+            : Math.min(
+                params.processLimit,
+                quota.transcriptions.remaining,
+                quota.analyses.remaining
+              );
           const batch = pending.slice(0, maxByQuota);
           for (const item of batch) {
             if (Date.now() - startedAt >= effectiveTimeBudgetMs) {
@@ -675,8 +701,10 @@ export function buildApp() {
             }
             attempted += 1;
             try {
-              await transcribeCallRecording(item.callId);
-              await analyzeCallTranscript(item.callId);
+              await transcribeCallRecording(item.callId, { cleanupAudio });
+              if (!params.transcribeOnly) {
+                await analyzeCallTranscript(item.callId);
+              }
               processed += 1;
             } catch (err) {
               failed += 1;
@@ -690,6 +718,7 @@ export function buildApp() {
       const result = {
         status: "ok",
         mode: runInBackground ? "background" : "sync",
+        transcribeOnly: params.transcribeOnly,
         durationMs: Date.now() - startedAt,
         windowMinutes: params.windowMinutes,
         tenantsSynced: tenantsToSync.length,
@@ -717,6 +746,7 @@ export function buildApp() {
       return {
         status: "accepted",
         mode: "background",
+        transcribeOnly: params.transcribeOnly,
         windowMinutes: params.windowMinutes,
         processLimit: params.processLimit,
         startedAt: new Date(startedAt).toISOString(),
@@ -724,6 +754,123 @@ export function buildApp() {
     }
 
     return executeCronSync();
+  });
+
+  // Scheduled historical transcription backfill chunk (designed for cron-job.org on Vercel Fluid Compute).
+  // Processes latest -> oldest fairly across all active organizations while reserving daily quota for live calls.
+  app.post("/api/v1/cron/transcribe-backfill", { preHandler: requireCronAuth }, async (req) => {
+    const startedAt = Date.now();
+    const rawQuery = (req.query ?? {}) as Record<string, unknown>;
+    const rawBody =
+      req.body && typeof req.body === "object" ? (req.body as Record<string, unknown>) : {};
+    const params = z
+      .object({
+        account: z.string().max(120).optional(),
+        batchSize: z.coerce.number().int().min(1).max(200).default(60),
+        maxAudioSeconds: z.coerce
+          .number()
+          .int()
+          .min(60)
+          .max(15000)
+          .default(env.BACKFILL_CHUNK_MAX_AUDIO_SECONDS),
+        reserveAudioSeconds: z.coerce
+          .number()
+          .int()
+          .min(0)
+          .max(100000)
+          .default(env.BACKFILL_LIVE_RESERVE_AUDIO_SECONDS),
+        reserveRequests: z.coerce
+          .number()
+          .int()
+          .min(0)
+          .max(10000)
+          .default(env.BACKFILL_LIVE_RESERVE_REQUESTS),
+        concurrency: z.coerce.number().int().min(1).max(6).default(env.TRANSCRIPTION_WORKER_CONCURRENCY),
+        timeBudgetMs: z.coerce.number().int().min(10000).max(250000).optional(),
+        excludeRecentMinutes: z.coerce.number().int().min(0).max(1440).default(15),
+        order: z.enum(["newest", "oldest"]).default("newest"),
+        transcribeOnly: z
+          .union([z.boolean(), z.enum(["true", "false"])])
+          .transform((v) => v === true || v === "true")
+          .default(true),
+        cleanupAudio: z
+          .union([z.boolean(), z.enum(["true", "false"])])
+          .transform((v) => v === true || v === "true")
+          .default(true),
+        fairPerAccount: z
+          .union([z.boolean(), z.enum(["true", "false"])])
+          .transform((v) => v === true || v === "true")
+          .default(true),
+        sync: z
+          .union([z.boolean(), z.enum(["true", "false"])])
+          .transform((v) => v === true || v === "true")
+          .default(false),
+      })
+      .parse({ ...rawQuery, ...rawBody });
+
+    const runInBackground = Boolean(process.env.VERCEL) && !params.sync;
+    const effectiveTimeBudgetMs = params.timeBudgetMs ?? (runInBackground ? 210000 : 60000);
+
+    const executeBackfillChunk = async () => {
+      const result = await runDailyBatchWorkerPool({
+        account: params.account,
+        batchSize: params.batchSize,
+        transcribeConcurrency: params.concurrency,
+        downloadConcurrency: params.concurrency,
+        analyzeConcurrency: params.concurrency,
+        transcribeOnly: params.transcribeOnly,
+        cleanupAudio: params.cleanupAudio,
+        order: params.order,
+        fairPerAccount: params.fairPerAccount,
+        reserveAudioSeconds: params.reserveAudioSeconds,
+        reserveRequests: params.reserveRequests,
+        maxAudioSeconds: params.maxAudioSeconds,
+        timeBudgetMs: effectiveTimeBudgetMs,
+        excludeRecentMinutes: params.excludeRecentMinutes,
+      });
+
+      const response = {
+        status: "ok",
+        mode: runInBackground ? "background" : "sync",
+        order: params.order,
+        transcribeOnly: params.transcribeOnly,
+        stoppedReason: result.stoppedReason,
+        processed: result.processed,
+        transcribed: result.transcribed,
+        analyzed: result.analyzed,
+        failed: result.failed,
+        skippedQuota: result.skippedQuota,
+        audioSecondsProcessed: result.audioSecondsProcessed,
+        remainingPending: result.remainingPending,
+        perAccount: result.perAccount,
+        durationMs: result.durationMs,
+        quotaAfter: result.quotaAfter,
+      };
+
+      logger.info(response, "Cron transcription backfill chunk finished");
+      return response;
+    };
+
+    if (runInBackground) {
+      waitUntil(
+        executeBackfillChunk().catch((err) => {
+          logger.error({ err }, "Background cron transcription backfill failed");
+        })
+      );
+      return {
+        status: "accepted",
+        mode: "background",
+        order: params.order,
+        transcribeOnly: params.transcribeOnly,
+        batchSize: params.batchSize,
+        maxAudioSeconds: params.maxAudioSeconds,
+        reserveAudioSeconds: params.reserveAudioSeconds,
+        timeBudgetMs: effectiveTimeBudgetMs,
+        startedAt: new Date(startedAt).toISOString(),
+      };
+    }
+
+    return executeBackfillChunk();
   });
 
   // Smartflo webhook receiver (default account, backward compatible)

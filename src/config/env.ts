@@ -49,6 +49,10 @@ const EnvSchema = z.object({
   DAILY_TRANSCRIPTION_AUDIO_SECONDS_LIMIT: z.coerce.number().int().min(60).max(1000000).default(25000),
   HOURLY_TRANSCRIPTION_AUDIO_SECONDS_LIMIT: z.coerce.number().int().min(60).max(1000000).default(6800),
   DAILY_ANALYSIS_LIMIT: z.coerce.number().int().min(1).max(100000).default(900),
+  // Quota reserved exclusively for live/upcoming calls so historical backfill never starves live transcription
+  BACKFILL_LIVE_RESERVE_AUDIO_SECONDS: z.coerce.number().int().min(0).max(1000000).default(7000),
+  BACKFILL_LIVE_RESERVE_REQUESTS: z.coerce.number().int().min(0).max(100000).default(250),
+  BACKFILL_CHUNK_MAX_AUDIO_SECONDS: z.coerce.number().int().min(60).max(100000).default(3000),
   TRANSCRIPTION_RPM_LIMIT: z.coerce.number().int().min(1).max(600).default(18),
   ANALYSIS_RPM_LIMIT: z.coerce.number().int().min(1).max(600).default(25),
   RECORDING_WORKER_CONCURRENCY: z.coerce.number().int().min(1).max(20).default(4),

@@ -91,17 +91,27 @@ Use the remote Streamable HTTP endpoint (`POST /mcp`) in your Claude MCP configu
 }
 ```
 
-## Scheduled Sync (Free via cron-job.org)
+## Scheduled Sync & Historical Backfill (Free via cron-job.org)
 
-To keep call records, transcripts, and AI analyses continuously up-to-date on Vercel Hobby (\$0/month), schedule a recurring **POST** request to:
+### 1. Live Upcoming Calls Sync (24/7)
+To keep incoming call records and transcriptions continuously up-to-date on Vercel Hobby (\$0/month), schedule a recurring **POST** request to:
 
-- **URL:** `https://your-server.example.com/api/v1/cron/sync`
+- **URL:** `https://your-server.example.com/api/v1/cron/sync?windowMinutes=60&processLimit=15&transcribeOnly=true`
 - **Method:** `POST`
-- **Schedule:** Every 5 or 10 minutes
+- **Schedule:** Every **10 minutes**
 - **Header:** `Authorization: Bearer <CRON_SECRET or MCP_API_KEY>` (or `x-cron-secret: <CRON_SECRET>`)
-- **Optional query params:** `?windowMinutes=60&processLimit=5&timeBudgetMs=20000`
 
-Each run syncs the last 60 minutes across all active Smartflo accounts and transcribes + analyzes pending answered calls within a 20-second budget so cron-job.org never times out.
+### 2. Historical Transcription Backfill (Latest → Oldest, Per-Org Fair Chunks)
+To transcribe historical call backlog daily without starving upcoming live calls (automatically reserves `7000s/day` & `250 req/day` for live calls and stops cleanly once `remainingPending === 0`), add a second **POST** job on `cron-job.org`:
+
+- **URL:** `https://your-server.example.com/api/v1/cron/transcribe-backfill?transcribeOnly=true&maxAudioSeconds=3000&reserveAudioSeconds=7000&batchSize=60`
+- **Method:** `POST`
+- **Schedule:** Hourly during off-peak night hours — e.g. **`00:00, 01:00, 02:00, 03:00, 04:00, 05:00, 06:00, 07:00 IST`** (cron `0 0-7 * * *` in `Asia/Kolkata`, or `30 18-23,0-1 * * *` in UTC)
+- **Header:** `Authorization: Bearer <CRON_SECRET or MCP_API_KEY>` (or `x-cron-secret: <CRON_SECRET>`)
+
+Check progress & ETA per organization anytime via:
+- `GET https://your-server.example.com/api/v1/backfill/status` (with `Authorization: Bearer <MCP_API_KEY>`)
+- Or locally: `npm run backfill:process -- --status-only`
 
 ## Tests & Build
 

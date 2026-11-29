@@ -13,7 +13,7 @@ import {
 import { formatForSmartfloQuery, getDayBoundsUtc, parseSmartfloTimestamp, validateDateRange } from "../src/utils/dates.js";
 import { decryptSecret, encryptSecret, hashPhone, maskPhone, redactParameters } from "../src/utils/pii.js";
 import { generateRawApiKey, hashApiKey, normalizeSlug, toSafeAccountSummary } from "../src/services/account.service.js";
-import { buildDateChunks } from "../src/services/backfill.service.js";
+import { buildDateChunks, interleaveFairlyByTenant } from "../src/services/backfill.service.js";
 import { classifyRateLimitError } from "../src/services/quota.service.js";
 
 describe("Date & Timezone utilities", () => {
@@ -361,6 +361,15 @@ describe("Backfill chunking & rate-limit classification", () => {
 
     const normal = classifyRateLimitError(new Error("Network timeout"));
     expect(normal.kind).toBe("none");
+  });
+
+  it("interleaves pending calls fairly round-robin across organizations and spills over when one finishes", () => {
+    const orgA = ["a1", "a2", "a3", "a4", "a5"];
+    const orgB = ["b1", "b2"];
+    const interleaved = interleaveFairlyByTenant([orgA, orgB], 6);
+    expect(interleaved).toEqual(["a1", "b1", "a2", "b2", "a3", "a4"]);
+    expect(interleaveFairlyByTenant([orgA, orgB], 0)).toEqual([]);
+    expect(interleaveFairlyByTenant([], 10)).toEqual([]);
   });
 });
 
