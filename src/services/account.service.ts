@@ -218,6 +218,18 @@ export async function resolveTenantForContext(
     return found;
   }
 
+  // Prefer an existing active tenant instead of auto-creating a duplicate Default Tenant
+  const existingActive = await db
+    .select()
+    .from(tenants)
+    .where(eq(tenants.active, true))
+    .orderBy(tenants.createdAt);
+
+  if (existingActive.length > 0) {
+    const preferred = existingActive.find((t) => t.name === env.DEFAULT_TENANT_NAME);
+    return preferred ?? existingActive[0]!;
+  }
+
   const def = await getOrCreateDefaultTenant();
   const rows = await db.select().from(tenants).where(eq(tenants.id, def.id)).limit(1);
   if (!rows[0]) {
@@ -604,19 +616,29 @@ export function getWebhookSecretForTenant(tenant: TenantRow): string {
 }
 
 /**
- * Returns all active tenants that have Smartflo credentials configured (in DB or default env).
+ * Returns all active tenants that have Smartflo credentials configured (in DB, or default env
+ * only when no DB-configured active accounts exist).
  */
 export async function listSyncableTenants(): Promise<TenantRow[]> {
+  let activeTenants = await db.select().from(tenants).where(eq(tenants.active, true));
+
+  const withDbCreds = activeTenants.filter((t) =>
+    Boolean(t.smartfloApiKeyEncrypted || (t.smartfloEmailEncrypted && t.smartfloPasswordEncrypted))
+  );
+  if (withDbCreds.length > 0) {
+    return withDbCreds;
+  }
+
+  // Fallback for single-tenant env-only deployments with no DB credentials yet
+  const hasGlobalEnvCreds = Boolean(
+    env.SMARTFLOW_API_KEY || (env.SMARTFLOW_EMAIL && env.SMARTFLOW_PASSWORD)
+  );
+  if (!hasGlobalEnvCreds) {
+    return [];
+  }
+
   await getOrCreateDefaultTenant();
-  const activeTenants = await db.select().from(tenants).where(eq(tenants.active, true));
-  return activeTenants.filter((t) => {
-    const hasDbCreds = Boolean(
-      t.smartfloApiKeyEncrypted || (t.smartfloEmailEncrypted && t.smartfloPasswordEncrypted)
-    );
-    const hasEnvCreds =
-      t.name === env.DEFAULT_TENANT_NAME &&
-      Boolean(env.SMARTFLOW_API_KEY || (env.SMARTFLOW_EMAIL && env.SMARTFLOW_PASSWORD));
-    return hasDbCreds || hasEnvCreds;
-  });
+  activeTenants = await db.select().from(tenants).where(eq(tenants.active, true));
+  return activeTenants.filter((t) => t.name === env.DEFAULT_TENANT_NAME);
 }
 
