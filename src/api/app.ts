@@ -114,6 +114,32 @@ async function requireCronAuth(req: FastifyRequest, reply: FastifyReply) {
 export function buildApp() {
   const app = Fastify({ logger: false });
 
+  // Accept form-encoded POST bodies (default from cron-job.org) and empty JSON bodies without 415/400 errors
+  app.addContentTypeParser(
+    "application/x-www-form-urlencoded",
+    { parseAs: "string" },
+    (_req, body, done) => {
+      try {
+        const raw = typeof body === "string" ? body : body.toString("utf8");
+        done(null, raw ? Object.fromEntries(new URLSearchParams(raw)) : {});
+      } catch (err) {
+        done(err as Error, undefined);
+      }
+    }
+  );
+  app.addContentTypeParser("application/json", { parseAs: "string" }, (_req, body, done) => {
+    const raw = (typeof body === "string" ? body : body.toString("utf8")).trim();
+    if (!raw) {
+      done(null, {});
+      return;
+    }
+    try {
+      done(null, JSON.parse(raw));
+    } catch (err) {
+      done(err as Error, undefined);
+    }
+  });
+
   app.addHook("onResponse", async (req, reply) => {
     logger.info(
       {
@@ -585,7 +611,7 @@ export function buildApp() {
       .object({
         account: z.string().max(120).optional(),
         windowMinutes: z.coerce.number().int().min(5).max(1440).default(60),
-        processLimit: z.coerce.number().int().min(0).max(20).default(10),
+        processLimit: z.coerce.number().int().min(0).max(100).default(25),
         timeBudgetMs: z.coerce.number().int().min(5000).max(240000).optional(),
         transcribeOnly: z
           .union([z.boolean(), z.enum(["true", "false"])])
