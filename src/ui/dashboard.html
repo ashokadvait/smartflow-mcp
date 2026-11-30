@@ -556,9 +556,11 @@
   <main id="appRoot">
     <div id="authScreen" class="auth-box" style="display:none;">
       <h2 style="margin-bottom:6px;">Connect to SmartFlow API</h2>
-      <div class="muted">Enter your <code>MCP_API_KEY</code> from <code>.env</code>. It is stored only in your browser's localStorage.</div>
-      <input type="password" id="apiKeyInput" placeholder="Paste MCP_API_KEY..." />
+      <div class="muted">Enter your admin <code>MCP_API_KEY</code> (all organizations &amp; key management) or a client <code>sf_acc_...</code> key. Stored only in your browser's localStorage.</div>
+      <div id="authError" class="banner error" style="display:none;margin:12px 0 4px;padding:10px 12px;"></div>
+      <input type="password" id="apiKeyInput" placeholder="Paste API key..." />
       <button id="saveKeyBtn" class="primary">Unlock Dashboard</button>
+      <button id="backToDashboardBtn" type="button" style="display:none;margin-top:8px;">← Back to Dashboard</button>
     </div>
 
     <div id="dashboardContent" style="display:none;">
@@ -948,13 +950,25 @@
       }
     }
 
-    function showAuthScreen(msg) {
+    let hasLoadedDashboard = false;
+
+    function showAuthScreen(msg, allowBack = false) {
       document.getElementById("authScreen").style.display = "block";
       document.getElementById("dashboardContent").style.display = "none";
-      if (msg) setBanner(msg, true);
+      const errEl = document.getElementById("authError");
+      if (msg) {
+        errEl.textContent = msg;
+        errEl.style.display = "block";
+      } else {
+        errEl.textContent = "";
+        errEl.style.display = "none";
+      }
+      const backBtn = document.getElementById("backToDashboardBtn");
+      backBtn.style.display = allowBack && hasLoadedDashboard ? "block" : "none";
     }
 
     function showDashboard() {
+      hasLoadedDashboard = true;
       document.getElementById("authScreen").style.display = "none";
       document.getElementById("dashboardContent").style.display = "block";
     }
@@ -1408,17 +1422,35 @@
     });
     document.getElementById("keyBtn").addEventListener("click", () => {
       document.getElementById("apiKeyInput").value = getApiKey();
-      showAuthScreen();
+      showAuthScreen("", true);
+    });
+    document.getElementById("backToDashboardBtn").addEventListener("click", () => {
+      showDashboard();
+    });
+    document.getElementById("apiKeyInput").addEventListener("keydown", (ev) => {
+      if (ev.key === "Enter") document.getElementById("saveKeyBtn").click();
     });
     document.getElementById("saveKeyBtn").addEventListener("click", async () => {
+      const btn = document.getElementById("saveKeyBtn");
       const val = document.getElementById("apiKeyInput").value.trim();
+      if (!val) {
+        showAuthScreen("Please enter an API key.", hasLoadedDashboard);
+        return;
+      }
       localStorage.setItem(STORAGE_KEY, val);
       setSelectedAccount("");
+      btn.disabled = true;
+      btn.textContent = "Unlocking...";
       try {
         await loadAccountsContext();
         await loadDashboard();
       } catch (e) {
-        if (e.message !== "Unauthorized") setBanner(`Error: ${e.message}`, true);
+        if (e.message !== "Unauthorized") {
+          showAuthScreen(`Error: ${e.message}`, hasLoadedDashboard);
+        }
+      } finally {
+        btn.disabled = false;
+        btn.textContent = "Unlock Dashboard";
       }
     });
 
