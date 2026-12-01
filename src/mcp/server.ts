@@ -1,5 +1,5 @@
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
-import { eq } from "drizzle-orm";
+import { and, desc, eq } from "drizzle-orm";
 import { z } from "zod";
 import {
   comparePeriods,
@@ -11,6 +11,7 @@ import {
   getCallTranscript,
   getConversionFunnel,
   getDailyCallReport,
+  getDepartments,
   getFollowups,
   getHotLeads,
   getLeadDetails,
@@ -18,7 +19,7 @@ import {
   searchCalls,
 } from "../analytics/analytics.service.js";
 import { db } from "../db/client.js";
-import { agents } from "../db/schema/index.js";
+import { agents, syncLogs } from "../db/schema/index.js";
 import { getSafeProviderMetadata } from "../providers/registry.js";
 import {
   listAccessibleAccounts,
@@ -28,6 +29,8 @@ import {
 } from "../services/account.service.js";
 import { askCallAnalytics } from "../services/ask-analytics.service.js";
 import { recordToolAudit } from "../services/audit.service.js";
+import { getBackfillProgressStatus } from "../services/backfill.service.js";
+import { getDailyQuotaStatus } from "../services/quota.service.js";
 import { generateFullDailyReport, getMissedOpportunities } from "../services/report.service.js";
 import { getTodayYmd, validateDateRange } from "../utils/dates.js";
 
@@ -87,12 +90,63 @@ async function executeAuditedTool<T>(
   }
 }
 
+async function getScopedTranscriptionStatus(auth: AuthContext, requestedAccount?: string) {
+  const full = await getBackfillProgressStatus();
+  const scopeToSingleTenant = auth.role === "tenant" || Boolean(requestedAccount?.trim());
+
+  let organizations = full.organizations;
+  let resolvedTenantId: string | undefined = auth.tenantId;
+
+  if (scopeToSingleTenant) {
+    const tenant = await resolveTenantForContext(auth, requestedAccount);
+    resolvedTenantId = tenant.id;
+    organizations = full.organizations.filter((o) => o.tenantId === tenant.id);
+  }
+
+  const enrichedOrgs = organizations.map((o) => ({
+    ...o,
+    pendingAnalyses: Math.max(0, o.transcribedCalls - o.analyzedCalls),
+  }));
+
+  const eligibleRecordings = enrichedOrgs.reduce((s, o) => s + o.eligibleRecordings, 0);
+  const transcribedCalls = enrichedOrgs.reduce((s, o) => s + o.transcribedCalls, 0);
+  const pendingTranscriptions = enrichedOrgs.reduce((s, o) => s + o.pendingTranscriptions, 0);
+  const analyzedCalls = enrichedOrgs.reduce((s, o) => s + o.analyzedCalls, 0);
+  const pendingAnalyses = enrichedOrgs.reduce((s, o) => s + o.pendingAnalyses, 0);
+  const pendingAudioSeconds = enrichedOrgs.reduce((s, o) => s + o.pendingAudioSeconds, 0);
+  const dailyBackfillCap = Math.max(1, full.backfillBudget.dailyBackfillCapAudioSeconds);
+
+  const payload = {
+    accessScope: scopeToSingleTenant ? "single_account" : "all_accounts",
+    totals: {
+      eligibleRecordings,
+      transcribedCalls,
+      pendingTranscriptions,
+      analyzedCalls,
+      pendingAnalyses,
+      pendingAudioSeconds,
+      pendingAudioHours: Math.round((pendingAudioSeconds / 3600) * 10) / 10,
+      percentComplete:
+        eligibleRecordings > 0
+          ? Math.round((transcribedCalls / eligibleRecordings) * 1000) / 10
+          : 100,
+      estimatedDaysRemaining:
+        pendingAudioSeconds > 0 ? Math.ceil(pendingAudioSeconds / dailyBackfillCap) : 0,
+    },
+    organizations: enrichedOrgs,
+    quota: full.quota,
+    backfillBudget: full.backfillBudget,
+  };
+
+  return { resolvedTenantId, payload };
+}
+
 export function createMcpServer(authOrActor: AuthContext | string = "mcp-client"): McpServer {
   const auth = normalizeAuthContext(authOrActor);
 
   const server = new McpServer({
     name: "smartflow-intelligence",
-    version: "1.1.0",
+    version: "1.2.0",
   });
 
   // 0. List accessible Smartflo accounts
@@ -166,12 +220,17 @@ export function createMcpServer(authOrActor: AuthContext | string = "mcp-client"
   // 2. Search calls
   server.tool(
     "search_calls",
-    "Search calls by date range, agent, status, AI outcome, or transcript keyword (phone numbers are masked).",
+    "Search calls by date range, agent, department/branch, status, AI outcome, pending follow-up, or transcript keyword (phone numbers are masked).",
     {
       account: accountParam,
       from: z.string().datetime({ offset: true }).describe("Start ISO-8601 timestamp with offset"),
       to: z.string().datetime({ offset: true }).describe("End ISO-8601 timestamp with offset"),
       agentId: z.string().uuid().optional(),
+      department: z
+        .string()
+        .max(120)
+        .optional()
+        .describe("Optional branch/department/campaign filter (from get_departments)"),
       status: z.enum(["answered", "missed", "failed", "other"]).optional(),
       outcome: z
         .enum([
@@ -184,6 +243,7 @@ export function createMcpServer(authOrActor: AuthContext | string = "mcp-client"
           "unknown",
         ])
         .optional(),
+      hasFollowup: z.boolean().optional().describe("When true, only return calls with a pending follow-up"),
       searchText: z.string().max(200).optional(),
       limit: z.number().int().min(1).max(100).default(20),
     },
@@ -195,8 +255,10 @@ export function createMcpServer(authOrActor: AuthContext | string = "mcp-client"
           from: range.from,
           to: range.to,
           agentId: args.agentId,
+          department: args.department,
           status: args.status,
           outcome: args.outcome,
+          hasFollowup: args.hasFollowup,
           searchText: args.searchText,
           limit: args.limit,
         });
@@ -510,6 +572,178 @@ export function createMcpServer(authOrActor: AuthContext | string = "mcp-client"
       })
   );
 
+  // 19. Transcription & AI analysis backfill progress across organizations (or a single account)
+  server.tool(
+    "get_transcription_status",
+    "Get transcription and AI analysis coverage across all accessible organizations (or a single account): eligible recordings, transcribed count, pending count, analyzed count, pending audio hours, % complete, rolling 24h/1h quota usage, and estimated days remaining.",
+    {
+      account: accountParam,
+    },
+    async (args) => {
+      const start = Date.now();
+      let resolvedTenantId: string | undefined = auth.tenantId;
+      try {
+        const { resolvedTenantId: tid, payload } = await getScopedTranscriptionStatus(
+          auth,
+          args.account
+        );
+        resolvedTenantId = tid;
+        await recordToolAudit({
+          tenantId: resolvedTenantId,
+          actor: auth.actor,
+          toolName: "get_transcription_status",
+          parameters: args,
+          outcome: "success",
+          durationMs: Date.now() - start,
+        });
+        return {
+          content: [{ type: "text" as const, text: JSON.stringify(payload, null, 2) }],
+        };
+      } catch (err) {
+        await recordToolAudit({
+          tenantId: resolvedTenantId,
+          actor: auth.actor,
+          toolName: "get_transcription_status",
+          parameters: args,
+          outcome: "error",
+          durationMs: Date.now() - start,
+        }).catch(() => {});
+        const message = err instanceof Error ? err.message : String(err);
+        return {
+          isError: true,
+          content: [{ type: "text" as const, text: JSON.stringify({ error: message }) }],
+        };
+      }
+    }
+  );
+
+  // 20. Smartflo sync status & recent sync logs
+  server.tool(
+    "get_sync_status",
+    "Check Smartflo call-sync freshness and recent sync run logs (status, fetched/inserted/updated counts, and any error summaries) for an account.",
+    {
+      account: accountParam,
+      limit: z.number().int().min(1).max(30).default(10),
+    },
+    async (args) =>
+      executeAuditedTool("get_sync_status", args, auth, args.account, async (tenant) => {
+        const recent = await db
+          .select({
+            id: syncLogs.id,
+            syncType: syncLogs.syncType,
+            status: syncLogs.status,
+            rangeFrom: syncLogs.rangeFrom,
+            rangeTo: syncLogs.rangeTo,
+            fetchedCount: syncLogs.fetchedCount,
+            insertedCount: syncLogs.insertedCount,
+            updatedCount: syncLogs.updatedCount,
+            errorSummary: syncLogs.errorSummary,
+            startedAt: syncLogs.startedAt,
+            finishedAt: syncLogs.finishedAt,
+          })
+          .from(syncLogs)
+          .where(eq(syncLogs.tenantId, tenant.id))
+          .orderBy(desc(syncLogs.startedAt))
+          .limit(args.limit);
+
+        return {
+          account: { id: tenant.id, slug: tenant.slug, name: tenant.name },
+          recentSyncs: recent,
+        };
+      })
+  );
+
+  // 21. List telecallers / agents
+  server.tool(
+    "list_agents",
+    "List agents/telecallers for an account (use the returned `id` in `search_calls`, `get_agent_performance`, or `get_agent_coaching_report`).",
+    {
+      account: accountParam,
+      activeOnly: z.boolean().default(false).describe("When true, only return active agents"),
+    },
+    async (args) =>
+      executeAuditedTool("list_agents", args, auth, args.account, async (tenant) => {
+        const whereClause = args.activeOnly
+          ? and(eq(agents.tenantId, tenant.id), eq(agents.active, true))
+          : eq(agents.tenantId, tenant.id);
+
+        const list = await db
+          .select({
+            id: agents.id,
+            externalId: agents.externalId,
+            name: agents.name,
+            active: agents.active,
+          })
+          .from(agents)
+          .where(whereClause)
+          .orderBy(agents.name);
+
+        return {
+          account: { id: tenant.id, slug: tenant.slug, name: tenant.name },
+          count: list.length,
+          agents: list,
+        };
+      })
+  );
+
+  // 22. List branches / departments with call counts
+  server.tool(
+    "get_departments",
+    "List distinct branches/departments (campaigns) and their call counts for an account within a date range.",
+    {
+      account: accountParam,
+      from: z.string().datetime({ offset: true }).describe("Start ISO-8601 timestamp with offset"),
+      to: z.string().datetime({ offset: true }).describe("End ISO-8601 timestamp with offset"),
+    },
+    async (args) =>
+      executeAuditedTool("get_departments", args, auth, args.account, (tenant) => {
+        const range = validateDateRange(args.from, args.to);
+        return getDepartments({
+          tenantId: tenant.id,
+          from: range.from,
+          to: range.to,
+        });
+      })
+  );
+
+  // 23. Active AI providers and rolling 24h/1h quota usage
+  server.tool(
+    "get_provider_and_quota_status",
+    "Inspect active transcription/analysis provider configuration (no secrets) and current rolling 24-hour and 1-hour transcription & analysis quota usage.",
+    {},
+    async () => {
+      const start = Date.now();
+      try {
+        const [providers, quota] = await Promise.all([
+          Promise.resolve(getSafeProviderMetadata()),
+          getDailyQuotaStatus(),
+        ]);
+        await recordToolAudit({
+          tenantId: auth.tenantId,
+          actor: auth.actor,
+          toolName: "get_provider_and_quota_status",
+          parameters: {},
+          outcome: "success",
+          durationMs: Date.now() - start,
+        });
+        return {
+          content: [
+            {
+              type: "text" as const,
+              text: JSON.stringify({ providers, quota }, null, 2),
+            },
+          ],
+        };
+      } catch (err) {
+        const message = err instanceof Error ? err.message : String(err);
+        return {
+          isError: true,
+          content: [{ type: "text" as const, text: JSON.stringify({ error: message }) }],
+        };
+      }
+    }
+  );
+
   // Read-only MCP resources (no secrets, no broad transcripts)
   server.resource("accessible-accounts", "smartflow://accounts", async (uri) => {
     const accounts = await listAccessibleAccounts(auth);
@@ -519,6 +753,19 @@ export function createMcpServer(authOrActor: AuthContext | string = "mcp-client"
           uri: uri.href,
           mimeType: "application/json",
           text: JSON.stringify(accounts, null, 2),
+        },
+      ],
+    };
+  });
+
+  server.resource("backfill-status", "smartflow://backfill/status", async (uri) => {
+    const { payload } = await getScopedTranscriptionStatus(auth);
+    return {
+      contents: [
+        {
+          uri: uri.href,
+          mimeType: "application/json",
+          text: JSON.stringify(payload, null, 2),
         },
       ],
     };
