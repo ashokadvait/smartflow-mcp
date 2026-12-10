@@ -1,11 +1,11 @@
 import { and, eq } from "drizzle-orm";
 import { db, getOrCreateDefaultTenant } from "../db/client.js";
 import { agents, calls, leads, recordings, syncLogs } from "../db/schema/index.js";
-import { SmartFlowClient } from "../integrations/smartflow/client.js";
 import type { SmartFlowAgent, SmartFlowCall } from "../integrations/smartflow/types.js";
+import type { TelephonyClient } from "../integrations/telephony.js";
 import { logger } from "../utils/logger.js";
 import { encryptSecret, hashPhone, normalizePhone } from "../utils/pii.js";
-import { getSmartFlowClientForTenant } from "./account.service.js";
+import { getTelephonyClientForTenant } from "./account.service.js";
 
 export interface SyncSummary {
   syncLogId: string;
@@ -248,18 +248,18 @@ export async function syncCallsWindow(params: {
   tenantId?: string;
   syncType?: string;
   syncAgentsFirst?: boolean;
-  client?: SmartFlowClient;
+  client?: TelephonyClient;
 }): Promise<SyncSummary> {
   const targetTenantId = params.tenantId ?? (await getOrCreateDefaultTenant()).id;
   let tenant: { id: string; timezone: string };
-  let client: SmartFlowClient;
+  let client: TelephonyClient;
 
   if (params.client) {
     const def = await getOrCreateDefaultTenant();
     tenant = { id: targetTenantId, timezone: def.timezone };
     client = params.client;
   } else {
-    const resolved = await getSmartFlowClientForTenant(targetTenantId);
+    const resolved = await getTelephonyClientForTenant(targetTenantId);
     tenant = { id: resolved.tenant.id, timezone: resolved.tenant.timezone };
     client = resolved.client;
   }

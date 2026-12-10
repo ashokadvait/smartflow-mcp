@@ -19,6 +19,15 @@ const EnvSchema = z.object({
   SMARTFLOW_RATE_LIMIT_RPS: z.coerce.number().min(1).max(100).default(5),
   SMARTFLOW_WEBHOOK_SECRET: z.string().optional().default(""),
 
+  MYOPERATOR_BASE_URL: z.string().url().default("https://developers.myoperator.co"),
+  MYOPERATOR_API_TOKEN: z.string().optional().default(""),
+  MYOPERATOR_COMPANY_ID: z.string().optional().default(""),
+  MYOPERATOR_ALLOWED_MEDIA_HOSTS: z
+    .string()
+    .default("myoperator.co,myoperator.com,amazonaws.com,cloudfront.net,storage.googleapis.com"),
+  MYOPERATOR_RATE_LIMIT_RPS: z.coerce.number().min(1).max(100).default(5),
+  MYOPERATOR_WEBHOOK_SECRET: z.string().optional().default(""),
+
   TRANSCRIPTION_PROVIDER: z.enum(["groq", "openai"]).default("groq"),
   TRANSCRIPTION_MODEL: z.string().default("whisper-large-v3-turbo"),
   TRANSCRIPTION_LANGUAGE: z.string().optional().default(""),

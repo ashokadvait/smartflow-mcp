@@ -16,6 +16,7 @@ import {
 import { env } from "../config/env.js";
 import { db, getOrCreateDefaultTenant } from "../db/client.js";
 import { callAnalyses, calls, recordings, syncLogs } from "../db/schema/index.js";
+import { parseMyOperatorWebhook } from "../integrations/myoperator/webhooks.js";
 import { parseSmartfloWebhook } from "../integrations/smartflow/webhooks.js";
 import { createMcpServer } from "../mcp/server.js";
 import { analyzeCallTranscript } from "../pipeline/analysis.pipeline.js";
@@ -28,6 +29,7 @@ import {
   createApiKeyRecord,
   getAccountCredentialsForEdit,
   getTenantByIdentifier,
+  getTelephonyClientForTenant,
   getWebhookSecretForTenant,
   listAccessibleAccounts,
   listAllAccounts,
@@ -192,18 +194,23 @@ export function buildApp() {
     return { role: auth.role, count: accounts.length, accounts };
   });
 
-  // Create a Smartflo account (admin only)
+  // Create a telephony account (Smartflo or MyOperator, admin only)
   app.post("/api/v1/accounts", { preHandler: requireAdmin }, async (req, reply) => {
     const body = z
       .object({
         name: z.string().min(2).max(120),
         slug: z.string().min(3).max(64).optional(),
         timezone: z.string().default("Asia/Kolkata"),
+        provider: z.enum(["smartflo", "myoperator"]).default("smartflo"),
         smartfloBaseUrl: z.string().url().optional(),
         smartfloApiKey: z.string().min(1).optional(),
         smartfloEmail: z.string().email().optional(),
         smartfloPassword: z.string().min(1).optional(),
         smartfloWebhookSecret: z.string().min(1).optional(),
+        myoperatorBaseUrl: z.string().url().optional(),
+        myoperatorApiToken: z.string().min(1).optional(),
+        myoperatorCompanyId: z.string().min(1).optional(),
+        myoperatorWebhookSecret: z.string().min(1).optional(),
       })
       .parse(req.body);
     const created = await createAccount(body);
@@ -216,7 +223,7 @@ export function buildApp() {
     return getAccountCredentialsForEdit(account);
   });
 
-  // Update a Smartflo account's settings or credentials (admin only)
+  // Update a telephony account's settings or credentials (admin only)
   app.patch("/api/v1/accounts/:account", { preHandler: requireAdmin }, async (req) => {
     const { account } = z.object({ account: z.string().min(1) }).parse(req.params);
     const body = z
@@ -225,14 +232,36 @@ export function buildApp() {
         slug: z.string().min(3).max(64).optional(),
         timezone: z.string().optional(),
         active: z.boolean().optional(),
+        provider: z.enum(["smartflo", "myoperator"]).optional(),
         smartfloBaseUrl: z.string().url().nullable().optional(),
         smartfloApiKey: z.string().nullable().optional(),
         smartfloEmail: z.string().email().nullable().optional(),
         smartfloPassword: z.string().nullable().optional(),
         smartfloWebhookSecret: z.string().nullable().optional(),
+        myoperatorBaseUrl: z.string().url().nullable().optional(),
+        myoperatorApiToken: z.string().nullable().optional(),
+        myoperatorCompanyId: z.string().nullable().optional(),
+        myoperatorWebhookSecret: z.string().nullable().optional(),
       })
       .parse(req.body);
     return updateAccount(account, body);
+  });
+
+  // Test telephony API connection (Smartflo or MyOperator) for an account (admin only)
+  app.post("/api/v1/accounts/:account/test-connection", { preHandler: requireAdmin }, async (req) => {
+    const { account } = z.object({ account: z.string().min(1) }).parse(req.params);
+    const tenant = await getTenantByIdentifier(account);
+    if (!tenant) {
+      throw new NotFoundError(`Account "${account}" not found.`);
+    }
+    const { client } = await getTelephonyClientForTenant(tenant.id);
+    const fetchedAgents = await client.getAgents();
+    return {
+      ok: true,
+      account: tenant.slug ?? tenant.name,
+      provider: client.provider,
+      agentsFound: fetchedAgents.length,
+    };
   });
 
   // List API keys (admin only; optionally filter by ?account=<slug>)
@@ -938,6 +967,86 @@ export function buildApp() {
       "Smartflo account webhook ingested"
     );
     return reply.status(200).send({ received: true, accountSlug: tenant.slug, callId: result.callId });
+  });
+
+  const handleMyOperatorWebhook = async (
+    tenantId: string,
+    accountSlug: string | null,
+    expectedSecret: string,
+    req: FastifyRequest,
+    reply: FastifyReply
+  ) => {
+    if (expectedSecret) {
+      const q = (req.query ?? {}) as Record<string, unknown>;
+      const provided = String(req.headers["x-webhook-secret"] ?? q.secret ?? "");
+      if (!safeSecretEquals(provided, expectedSecret)) {
+        throw new UnauthorizedError("Invalid webhook secret.");
+      }
+    }
+
+    const parsed = parseMyOperatorWebhook(req.body);
+
+    if (parsed.kind === "ignored") {
+      return reply.status(200).send({
+        received: true,
+        ignored: true,
+        eventType: parsed.eventType,
+        accountSlug,
+      });
+    }
+
+    if (parsed.kind === "disposition") {
+      await db
+        .update(calls)
+        .set({ disposition: parsed.disposition, updatedAt: new Date() })
+        .where(and(eq(calls.tenantId, tenantId), eq(calls.externalId, parsed.externalId)));
+      logger.info(
+        { tenantId, accountSlug, externalId: parsed.externalId, eventType: parsed.eventType },
+        "MyOperator disposition webhook ingested"
+      );
+      return reply.status(200).send({
+        received: true,
+        updatedDisposition: true,
+        externalId: parsed.externalId,
+        accountSlug,
+      });
+    }
+
+    const result = await upsertNormalizedCall(tenantId, parsed.call);
+    logger.info(
+      {
+        tenantId,
+        accountSlug,
+        callId: result.callId,
+        externalId: parsed.call.externalId,
+        eventType: parsed.eventType,
+        isNew: result.isNew,
+      },
+      "MyOperator webhook ingested"
+    );
+    return reply.status(200).send({
+      received: true,
+      accountSlug,
+      callId: result.callId,
+      eventType: parsed.eventType,
+    });
+  };
+
+  // MyOperator webhook receiver (default account)
+  app.post("/api/v1/webhooks/myoperator", async (req, reply) => {
+    const tenant = await getOrCreateDefaultTenant();
+    return handleMyOperatorWebhook(tenant.id, tenant.slug, env.MYOPERATOR_WEBHOOK_SECRET, req, reply);
+  });
+
+  // MyOperator webhook receiver for a specific account slug or UUID
+  app.post("/api/v1/webhooks/myoperator/:account", async (req, reply) => {
+    const { account } = z.object({ account: z.string().min(1) }).parse(req.params);
+    const tenant = await getTenantByIdentifier(account);
+    if (!tenant || !tenant.active) {
+      throw new NotFoundError(`MyOperator account "${account}" not found or inactive.`);
+    }
+    const expectedSecret = getWebhookSecretForTenant(tenant);
+    return handleMyOperatorWebhook(tenant.id, tenant.slug, expectedSecret, req, reply);
   });
 
   // Authenticated Streamable HTTP MCP endpoint (stateless per-request, multi-account aware)

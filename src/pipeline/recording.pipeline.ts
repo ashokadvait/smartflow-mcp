@@ -4,7 +4,9 @@ import path from "node:path";
 import { eq } from "drizzle-orm";
 import { env } from "../config/env.js";
 import { db } from "../db/client.js";
-import { recordings } from "../db/schema/index.js";
+import { calls, recordings } from "../db/schema/index.js";
+import { isMyOperatorRecordingRef } from "../integrations/myoperator/mappers.js";
+import { getTelephonyClientForTenant } from "../services/account.service.js";
 import { PermanentJobError, TransientJobError } from "../utils/errors.js";
 import { logger } from "../utils/logger.js";
 import { decryptSecret } from "../utils/pii.js";
@@ -23,11 +25,17 @@ export function validateRecordingUrl(rawUrl: string): URL {
     throw new PermanentJobError(`Disallowed recording URL protocol: ${parsed.protocol}`);
   }
 
-  const allowedHosts = env.SMARTFLOW_ALLOWED_MEDIA_HOSTS.split(",")
-    .map((h) => h.trim().toLowerCase())
+  const allowedHosts = [
+    ...env.SMARTFLOW_ALLOWED_MEDIA_HOSTS.split(","),
+    ...env.MYOPERATOR_ALLOWED_MEDIA_HOSTS.split(","),
+  ]
+    .map((h) => h.trim().toLowerCase().replace(/^\*\./, "").replace(/^\./, ""))
     .filter(Boolean);
 
-  if (!allowedHosts.includes(parsed.hostname.toLowerCase())) {
+  const hostname = parsed.hostname.toLowerCase();
+  const isAllowed = allowedHosts.some((allowed) => hostname === allowed || hostname.endsWith(`.${allowed}`));
+
+  if (!isAllowed) {
     throw new PermanentJobError(`Recording host "${parsed.hostname}" is not in SSRF allowlist.`);
   }
 
@@ -78,7 +86,26 @@ export async function downloadAndValidateRecording(recordingId: string): Promise
     throw new PermanentJobError(`Recording ${rec.id} has no source URL.`);
   }
 
-  const sourceUrl = decryptSecret(rec.sourceUrlEncrypted);
+  let sourceUrl = decryptSecret(rec.sourceUrlEncrypted);
+
+  // MyOperator recordings are stored as `myoperator-file:<filename>` and resolved on-demand
+  // via GET /recordings/link so temporary signed URLs never expire during historical backfill.
+  if (isMyOperatorRecordingRef(sourceUrl)) {
+    const [callRow] = await db
+      .select({ tenantId: calls.tenantId })
+      .from(calls)
+      .where(eq(calls.id, rec.callId))
+      .limit(1);
+    if (!callRow) {
+      throw new PermanentJobError(`Call ${rec.callId} not found for MyOperator recording ${rec.id}.`);
+    }
+    const { client } = await getTelephonyClientForTenant(callRow.tenantId);
+    if (!client.resolveRecordingUrl) {
+      throw new PermanentJobError(`Provider "${client.provider}" does not support resolving recording filenames.`);
+    }
+    sourceUrl = await client.resolveRecordingUrl(sourceUrl);
+  }
+
   const validatedUrl = validateRecordingUrl(sourceUrl);
 
   const response = await fetch(validatedUrl.toString(), {

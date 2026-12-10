@@ -52,6 +52,13 @@ export class SmartFlowApiError extends AppError {
   }
 }
 
+export class MyOperatorApiError extends AppError {
+  constructor(message: string, statusCode: number, cause?: unknown) {
+    const retryable = statusCode === 429 || statusCode >= 500;
+    super(message, { statusCode, code: "MYOPERATOR_API_ERROR", retryable, cause });
+  }
+}
+
 export class PermanentJobError extends AppError {
   constructor(message: string, cause?: unknown) {
     super(message, { statusCode: 422, code: "PERMANENT_JOB_ERROR", retryable: false, cause });

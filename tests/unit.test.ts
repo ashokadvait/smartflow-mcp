@@ -1,4 +1,12 @@
 import { describe, expect, it } from "vitest";
+import {
+  encodeMyOperatorRecordingRef,
+  extractMyOperatorFilename,
+  isMyOperatorRecordingRef,
+  mapMyOperatorSearchLog,
+  mapMyOperatorUser,
+} from "../src/integrations/myoperator/mappers.js";
+import { parseMyOperatorWebhook } from "../src/integrations/myoperator/webhooks.js";
 import { mapSmartfloCallRecord, mapSmartfloUser, normalizeCallStatus } from "../src/integrations/smartflow/mappers.js";
 import { parseSmartfloWebhook } from "../src/integrations/smartflow/webhooks.js";
 import { validateRecordingUrl } from "../src/pipeline/recording.pipeline.js";
@@ -309,19 +317,54 @@ describe("Multi-account helpers & API key generation", () => {
       slug: "acme-sales",
       timezone: "Asia/Kolkata",
       active: true,
+      provider: "smartflo",
       smartfloBaseUrl: "https://api-smartflo.tatateleservices.com/v1",
       smartfloApiKeyEncrypted: "iv:tag:ciphertext",
       smartfloEmailEncrypted: null,
       smartfloPasswordEncrypted: null,
       smartfloWebhookSecretEncrypted: "iv:tag:secret",
+      myoperatorBaseUrl: null,
+      myoperatorApiTokenEncrypted: null,
+      myoperatorCompanyId: null,
+      myoperatorWebhookSecretEncrypted: null,
       createdAt: now,
       updatedAt: now,
     });
 
+    expect(summary.provider).toBe("smartflo");
     expect(summary.hasSmartfloCredentials).toBe(true);
+    expect(summary.hasCredentials).toBe(true);
     expect(summary.hasWebhookSecret).toBe(true);
     expect(JSON.stringify(summary)).not.toContain("ciphertext");
     expect(JSON.stringify(summary)).not.toContain("iv:tag");
+
+    const myopSummary = toSafeAccountSummary({
+      id: "22222222-2222-2222-2222-222222222222",
+      name: "Beta Clinic",
+      slug: "beta-clinic",
+      timezone: "Asia/Kolkata",
+      active: true,
+      provider: "myoperator",
+      smartfloBaseUrl: null,
+      smartfloApiKeyEncrypted: null,
+      smartfloEmailEncrypted: null,
+      smartfloPasswordEncrypted: null,
+      smartfloWebhookSecretEncrypted: null,
+      myoperatorBaseUrl: "https://developers.myoperator.co",
+      myoperatorApiTokenEncrypted: "iv:tag:myopsecret",
+      myoperatorCompanyId: "6836cad944e39380",
+      myoperatorWebhookSecretEncrypted: "iv:tag:whsecret",
+      createdAt: now,
+      updatedAt: now,
+    });
+
+    expect(myopSummary.provider).toBe("myoperator");
+    expect(myopSummary.hasMyoperatorCredentials).toBe(true);
+    expect(myopSummary.hasCredentials).toBe(true);
+    expect(myopSummary.hasWebhookSecret).toBe(true);
+    expect(myopSummary.myoperatorCompanyId).toBe("6836cad944e39380");
+    expect(JSON.stringify(myopSummary)).not.toContain("myopsecret");
+    expect(JSON.stringify(myopSummary)).not.toContain("whsecret");
   });
 });
 
@@ -370,6 +413,216 @@ describe("Backfill chunking & rate-limit classification", () => {
     expect(interleaved).toEqual(["a1", "b1", "a2", "b2", "a3", "a4"]);
     expect(interleaveFairlyByTenant([orgA, orgB], 0)).toEqual([]);
     expect(interleaveFairlyByTenant([], 10)).toEqual([]);
+  });
+});
+
+describe("MyOperator mappers, webhooks & recording URL validation", () => {
+  it("maps MyOperator Get Users payload to normalized agent", () => {
+    const agent = mapMyOperatorUser({
+      user_id: "666666666666",
+      uuid: "777777777777",
+      company_id: "61eaa7ed83906838",
+      name: "Priya Sharma",
+      email: "priya@clinic.in",
+      extension: "14",
+      contact_number: "+919876543210",
+      is_active: "1",
+      is_enabled: "1",
+    });
+
+    expect(agent).toEqual({
+      externalId: "777777777777",
+      name: "Priya Sharma",
+      email: "priya@clinic.in",
+      agentNumber: "+919876543210",
+      active: true,
+    });
+  });
+
+  it("maps compact MyOperator Search Log / AfterCall record with recording filename ref", () => {
+    const call = mapMyOperatorSearchLog({
+      _source: {
+        _ai: "5db94c34447d2410",
+        _cl: "+919999999999",
+        _st: 1766492465,
+        _et: 1766492508,
+        _dr: "00:00:43",
+        _ev: 1,
+        _su: 1,
+        _fn: "abc123-v2.mp3",
+        _dn: "Sales",
+        _pm: [{ ky: "ui", vl: "s4.1766492465.1359" }],
+        _ld: [
+          {
+            _rr: [{ _id: "5d45a342eab18943", _na: "Agent 1", _em: "a1@clinic.in", _nr: "+919876500001" }],
+            _ds: "ANSWER",
+            _dr: "00:00:35",
+            _ac: "received",
+          },
+        ],
+      },
+    });
+
+    expect(call.externalId).toBe("5db94c34447d2410");
+    expect(call.smartfloUuid).toBe("s4.1766492465.1359");
+    expect(call.status).toBe("answered");
+    expect(call.direction).toBe("inbound");
+    expect(call.durationSeconds).toBe(43);
+    expect(call.answeredSeconds).toBe(35);
+    expect(call.agentExternalId).toBe("5d45a342eab18943");
+    expect(call.agentName).toBe("Agent 1");
+    expect(call.campaignId).toBe("Sales");
+    expect(call.recordingUrl).toBe("myoperator-file:abc123-v2.mp3");
+    expect(isMyOperatorRecordingRef(call.recordingUrl!)).toBe(true);
+    expect(extractMyOperatorFilename(call.recordingUrl!)).toBe("abc123-v2.mp3");
+    expect(encodeMyOperatorRecordingRef("https://recordings.myoperator.co/a.mp3")).toBe(
+      "https://recordings.myoperator.co/a.mp3"
+    );
+
+    // Live POST /search schema with allcaller_id, received_by, and login-gated fileurl
+    const liveCall = mapMyOperatorSearchLog({
+      _source: {
+        allcaller_id: "606d214005e39d6db975014a2253a876",
+        caller_number: "+919876543210",
+        start_time: 1796898692,
+        end_time: 1796898733,
+        duration: "00:00:41",
+        event: 1,
+        status: 1,
+        filename: "8e4e029dc80c-v2.mp3",
+        fileurl: "https://app.myoperator.com/panel/login-gated.mp3",
+        department_name: "Support",
+        additional_parameters: [{ key: "unique_id", value: "cb1.1796898692.1" }],
+        log_details: [
+          {
+            _ds: "ANSWER",
+            action: "received",
+            status: "1",
+            duration: "00:00:24",
+            received_by: [
+              {
+                user_id: "usr-42",
+                name: "Support Rep",
+                email: "rep@gutcare.in",
+                contact_number: "+919111122222",
+              },
+            ],
+          },
+        ],
+      },
+    });
+    expect(liveCall.externalId).toBe("606d214005e39d6db975014a2253a876");
+    expect(liveCall.smartfloUuid).toBe("cb1.1796898692.1");
+    expect(liveCall.agentExternalId).toBe("usr-42");
+    expect(liveCall.agentName).toBe("Support Rep");
+    expect(liveCall.answeredSeconds).toBe(24);
+    expect(liveCall.campaignId).toBe("Support");
+    expect(liveCall.recordingUrl).toBe("myoperator-file:8e4e029dc80c-v2.mp3");
+  });
+
+  it("parses MyOperator Webhook v2 call.summary, disposition, and ignores intermediate events", () => {
+    const summaryParsed = parseMyOperatorWebhook({
+      company_id: "6836cad944e39380",
+      event_id: "evt-1",
+      event_type: "call.summary",
+      timestamp: "2026-04-09T12:05:51Z",
+      channel: "call",
+      direction: "outgoing",
+      session_id: "cm3.1777014573.696689",
+      customer_identifier: "+911234567890",
+      payload: {
+        id: "cm3.1777014573.696689",
+        direction: "outgoing",
+        customer_number: "+911234567890",
+        status: "bridged",
+        started_at: "2026-04-09T12:05:14+00:00",
+        ended_at: "2026-04-09T12:05:51+00:00",
+        category: "obd",
+        duration: 37,
+        recording_filename: "rec-999-v2.mp3",
+        legs: [
+          {
+            leg_index: 1,
+            type: "agent",
+            result: "connected",
+            talk_duration: 28,
+            department: { id: "d1", name: "Bengaluru" },
+            agent: {
+              uuid: "6836cad947bcc605",
+              name: "Ravi",
+              email: "ravi@clinic.in",
+              contact: "+919876543210",
+              extension: "10",
+            },
+          },
+        ],
+        comments: [{ id: "c1", content: "Interested in consultation" }],
+      },
+    });
+
+    expect(summaryParsed.kind).toBe("call");
+    if (summaryParsed.kind === "call") {
+      expect(summaryParsed.call.externalId).toBe("cm3.1777014573.696689");
+      expect(summaryParsed.call.status).toBe("answered");
+      expect(summaryParsed.call.direction).toBe("outbound");
+      expect(summaryParsed.call.agentExternalId).toBe("6836cad947bcc605");
+      expect(summaryParsed.call.agentName).toBe("Ravi");
+      expect(summaryParsed.call.campaignId).toBe("Bengaluru");
+      expect(summaryParsed.call.answeredSeconds).toBe(28);
+      expect(summaryParsed.call.recordingUrl).toBe("myoperator-file:rec-999-v2.mp3");
+      expect(summaryParsed.call.disposition).toBe("Interested in consultation");
+    }
+
+    const dispParsed = parseMyOperatorWebhook({
+      event_id: "evt-2",
+      event_type: "disposition",
+      session_id: "cm3.1777014573.696689",
+      payload: {
+        dispositions: [{ type: 1, name: "Callback Scheduled" }],
+        comments: [{ content: "Call tomorrow 11am" }],
+      },
+    });
+    expect(dispParsed.kind).toBe("disposition");
+    if (dispParsed.kind === "disposition") {
+      expect(dispParsed.externalId).toBe("cm3.1777014573.696689");
+      expect(dispParsed.disposition).toBe("Callback Scheduled | Call tomorrow 11am");
+    }
+
+    const ignored = parseMyOperatorWebhook({
+      event_id: "evt-3",
+      event_type: "call.initiated",
+      session_id: "cm3.1",
+      payload: {},
+    });
+    expect(ignored.kind).toBe("ignored");
+
+    const legacyForm = parseMyOperatorWebhook({
+      myoperator: JSON.stringify({
+        _ai: "legacy-123",
+        _cl: "+919999988888",
+        _st: 1766492465,
+        _dr: "00:01:05",
+        _ev: 1,
+        _su: 2,
+      }),
+    });
+    expect(legacyForm.kind).toBe("call");
+    if (legacyForm.kind === "call") {
+      expect(legacyForm.call.externalId).toBe("legacy-123");
+      expect(legacyForm.call.status).toBe("missed");
+      expect(legacyForm.call.durationSeconds).toBe(65);
+    }
+  });
+
+  it("allows MyOperator HTTPS recording hosts and rejects unsafe hosts", () => {
+    expect(
+      validateRecordingUrl("https://recordings.myoperator.co/company123/file.mp3").hostname
+    ).toBe("recordings.myoperator.co");
+    expect(
+      validateRecordingUrl("https://myop-bucket.s3.ap-south-1.amazonaws.com/file.mp3").hostname
+    ).toBe("myop-bucket.s3.ap-south-1.amazonaws.com");
+    expect(() => validateRecordingUrl("http://recordings.myoperator.co/file.mp3")).toThrow();
+    expect(() => validateRecordingUrl("https://evil.example.com/file.mp3")).toThrow();
   });
 });
 

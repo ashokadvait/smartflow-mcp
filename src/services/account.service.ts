@@ -3,8 +3,10 @@ import { and, desc, eq, ilike, or } from "drizzle-orm";
 import { env } from "../config/env.js";
 import { db, getOrCreateDefaultTenant } from "../db/client.js";
 import { apiKeys, tenants } from "../db/schema/index.js";
+import { MyOperatorClient } from "../integrations/myoperator/client.js";
 import { SmartFlowAuthManager } from "../integrations/smartflow/auth.js";
 import { SmartFlowClient } from "../integrations/smartflow/client.js";
+import type { TelephonyClient, TelephonyProvider } from "../integrations/telephony.js";
 import { ConflictError, ForbiddenError, NotFoundError, UnauthorizedError, ValidationError } from "../utils/errors.js";
 import { decryptSecret, encryptSecret } from "../utils/pii.js";
 
@@ -23,8 +25,13 @@ export interface SafeAccountSummary {
   slug: string | null;
   timezone: string;
   active: boolean;
+  provider: TelephonyProvider;
   smartfloBaseUrl: string;
+  myoperatorBaseUrl: string;
+  myoperatorCompanyId: string | null;
   hasSmartfloCredentials: boolean;
+  hasMyoperatorCredentials: boolean;
+  hasCredentials: boolean;
   hasWebhookSecret: boolean;
   createdAt: Date;
   updatedAt: Date;
@@ -69,15 +76,31 @@ function safeEqual(a: string, b: string): boolean {
   return crypto.timingSafeEqual(bufA, bufB);
 }
 
+export function normalizeProvider(raw?: string | null): TelephonyProvider {
+  return raw?.trim().toLowerCase() === "myoperator" ? "myoperator" : "smartflo";
+}
+
 export function toSafeAccountSummary(row: TenantRow): SafeAccountSummary {
+  const provider = normalizeProvider(row.provider);
   const isDefault = row.name === env.DEFAULT_TENANT_NAME || row.slug === "default-tenant";
-  const hasDbCreds = Boolean(
+  const hasSmartfloDbCreds = Boolean(
     row.smartfloApiKeyEncrypted || (row.smartfloEmailEncrypted && row.smartfloPasswordEncrypted)
   );
-  const hasEnvCreds = isDefault && Boolean(env.SMARTFLOW_API_KEY || (env.SMARTFLOW_EMAIL && env.SMARTFLOW_PASSWORD));
-  const hasWebhookSecret = Boolean(
-    row.smartfloWebhookSecretEncrypted || (isDefault && env.SMARTFLOW_WEBHOOK_SECRET)
-  );
+  const hasSmartfloEnvCreds =
+    isDefault && Boolean(env.SMARTFLOW_API_KEY || (env.SMARTFLOW_EMAIL && env.SMARTFLOW_PASSWORD));
+  const hasSmartfloCredentials = hasSmartfloDbCreds || hasSmartfloEnvCreds;
+
+  const hasMyoperatorDbCreds = Boolean(row.myoperatorApiTokenEncrypted);
+  const hasMyoperatorEnvCreds = isDefault && Boolean(env.MYOPERATOR_API_TOKEN);
+  const hasMyoperatorCredentials = hasMyoperatorDbCreds || hasMyoperatorEnvCreds;
+
+  const hasCredentials =
+    provider === "myoperator" ? hasMyoperatorCredentials : hasSmartfloCredentials;
+
+  const hasWebhookSecret =
+    provider === "myoperator"
+      ? Boolean(row.myoperatorWebhookSecretEncrypted || (isDefault && env.MYOPERATOR_WEBHOOK_SECRET))
+      : Boolean(row.smartfloWebhookSecretEncrypted || (isDefault && env.SMARTFLOW_WEBHOOK_SECRET));
 
   return {
     id: row.id,
@@ -85,8 +108,13 @@ export function toSafeAccountSummary(row: TenantRow): SafeAccountSummary {
     slug: row.slug,
     timezone: row.timezone,
     active: row.active,
+    provider,
     smartfloBaseUrl: row.smartfloBaseUrl || env.SMARTFLOW_BASE_URL,
-    hasSmartfloCredentials: hasDbCreds || hasEnvCreds,
+    myoperatorBaseUrl: row.myoperatorBaseUrl || env.MYOPERATOR_BASE_URL,
+    myoperatorCompanyId: row.myoperatorCompanyId ?? null,
+    hasSmartfloCredentials,
+    hasMyoperatorCredentials,
+    hasCredentials,
     hasWebhookSecret,
     createdAt: row.createdAt,
     updatedAt: row.updatedAt,
@@ -266,14 +294,20 @@ export async function createAccount(input: {
   name: string;
   slug?: string;
   timezone?: string;
+  provider?: TelephonyProvider;
   smartfloBaseUrl?: string;
   smartfloApiKey?: string;
   smartfloEmail?: string;
   smartfloPassword?: string;
   smartfloWebhookSecret?: string;
+  myoperatorBaseUrl?: string;
+  myoperatorApiToken?: string;
+  myoperatorCompanyId?: string;
+  myoperatorWebhookSecret?: string;
 }): Promise<SafeAccountSummary> {
   const name = input.name.trim();
   const slug = normalizeSlug(input.slug ?? name);
+  const provider = normalizeProvider(input.provider);
 
   const existing = await db
     .select({ id: tenants.id })
@@ -292,12 +326,21 @@ export async function createAccount(input: {
       slug,
       timezone: input.timezone ?? env.DEFAULT_TIMEZONE,
       active: true,
+      provider,
       smartfloBaseUrl: input.smartfloBaseUrl?.trim() || null,
       smartfloApiKeyEncrypted: input.smartfloApiKey ? encryptSecret(input.smartfloApiKey.trim()) : null,
       smartfloEmailEncrypted: input.smartfloEmail ? encryptSecret(input.smartfloEmail.trim()) : null,
       smartfloPasswordEncrypted: input.smartfloPassword ? encryptSecret(input.smartfloPassword) : null,
       smartfloWebhookSecretEncrypted: input.smartfloWebhookSecret
         ? encryptSecret(input.smartfloWebhookSecret.trim())
+        : null,
+      myoperatorBaseUrl: input.myoperatorBaseUrl?.trim() || null,
+      myoperatorApiTokenEncrypted: input.myoperatorApiToken
+        ? encryptSecret(input.myoperatorApiToken.trim())
+        : null,
+      myoperatorCompanyId: input.myoperatorCompanyId?.trim() || null,
+      myoperatorWebhookSecretEncrypted: input.myoperatorWebhookSecret
+        ? encryptSecret(input.myoperatorWebhookSecret.trim())
         : null,
     })
     .returning();
@@ -311,16 +354,22 @@ export async function getAccountCredentialsForEdit(identifier: string): Promise<
   slug: string | null;
   timezone: string;
   active: boolean;
+  provider: TelephonyProvider;
   smartfloBaseUrl: string;
   smartfloApiKey: string;
   smartfloEmail: string;
   hasSmartfloPassword: boolean;
   smartfloWebhookSecret: string;
+  myoperatorBaseUrl: string;
+  myoperatorApiToken: string;
+  myoperatorCompanyId: string;
+  myoperatorWebhookSecret: string;
 }> {
   const row = await getTenantByIdentifier(identifier);
   if (!row) {
     throw new NotFoundError(`Account "${identifier}" not found.`);
   }
+  const provider = normalizeProvider(row.provider);
   const isDefault = row.name === env.DEFAULT_TENANT_NAME || row.slug === "default-tenant";
   const smartfloApiKey = row.smartfloApiKeyEncrypted
     ? decryptSecret(row.smartfloApiKeyEncrypted)
@@ -339,17 +388,33 @@ export async function getAccountCredentialsForEdit(identifier: string): Promise<
       ? env.SMARTFLOW_WEBHOOK_SECRET
       : "";
 
+  const myoperatorApiToken = row.myoperatorApiTokenEncrypted
+    ? decryptSecret(row.myoperatorApiTokenEncrypted)
+    : isDefault
+      ? env.MYOPERATOR_API_TOKEN
+      : "";
+  const myoperatorWebhookSecret = row.myoperatorWebhookSecretEncrypted
+    ? decryptSecret(row.myoperatorWebhookSecretEncrypted)
+    : isDefault
+      ? env.MYOPERATOR_WEBHOOK_SECRET
+      : "";
+
   return {
     id: row.id,
     name: row.name,
     slug: row.slug,
     timezone: row.timezone,
     active: row.active,
+    provider,
     smartfloBaseUrl: row.smartfloBaseUrl || env.SMARTFLOW_BASE_URL,
     smartfloApiKey,
     smartfloEmail,
     hasSmartfloPassword,
     smartfloWebhookSecret,
+    myoperatorBaseUrl: row.myoperatorBaseUrl || env.MYOPERATOR_BASE_URL,
+    myoperatorApiToken,
+    myoperatorCompanyId: row.myoperatorCompanyId ?? (isDefault ? env.MYOPERATOR_COMPANY_ID : ""),
+    myoperatorWebhookSecret,
   };
 }
 
@@ -360,11 +425,16 @@ export async function updateAccount(
     slug?: string;
     timezone?: string;
     active?: boolean;
+    provider?: TelephonyProvider;
     smartfloBaseUrl?: string | null;
     smartfloApiKey?: string | null;
     smartfloEmail?: string | null;
     smartfloPassword?: string | null;
     smartfloWebhookSecret?: string | null;
+    myoperatorBaseUrl?: string | null;
+    myoperatorApiToken?: string | null;
+    myoperatorCompanyId?: string | null;
+    myoperatorWebhookSecret?: string | null;
   }
 ): Promise<SafeAccountSummary> {
   const existing = await getTenantByIdentifier(identifier);
@@ -414,6 +484,7 @@ export async function updateAccount(
   }
   if (input.timezone !== undefined) patch.timezone = input.timezone;
   if (input.active !== undefined) patch.active = input.active;
+  if (input.provider !== undefined) patch.provider = normalizeProvider(input.provider);
   if (input.smartfloBaseUrl !== undefined) {
     patch.smartfloBaseUrl = input.smartfloBaseUrl ? input.smartfloBaseUrl.trim() : null;
   }
@@ -429,6 +500,22 @@ export async function updateAccount(
   if (input.smartfloWebhookSecret !== undefined) {
     patch.smartfloWebhookSecretEncrypted = input.smartfloWebhookSecret
       ? encryptSecret(input.smartfloWebhookSecret.trim())
+      : null;
+  }
+  if (input.myoperatorBaseUrl !== undefined) {
+    patch.myoperatorBaseUrl = input.myoperatorBaseUrl ? input.myoperatorBaseUrl.trim() : null;
+  }
+  if (input.myoperatorApiToken !== undefined) {
+    patch.myoperatorApiTokenEncrypted = input.myoperatorApiToken
+      ? encryptSecret(input.myoperatorApiToken.trim())
+      : null;
+  }
+  if (input.myoperatorCompanyId !== undefined) {
+    patch.myoperatorCompanyId = input.myoperatorCompanyId ? input.myoperatorCompanyId.trim() : null;
+  }
+  if (input.myoperatorWebhookSecret !== undefined) {
+    patch.myoperatorWebhookSecretEncrypted = input.myoperatorWebhookSecret
+      ? encryptSecret(input.myoperatorWebhookSecret.trim())
       : null;
   }
 
@@ -566,17 +653,35 @@ export async function revokeApiKeyRecord(keyId: string): Promise<{ id: string; d
 }
 
 /**
- * Builds a SmartFlowClient configured with the specific tenant's decrypted credentials.
- * Falls back to .env credentials for the default tenant if no DB credentials are stored.
+ * Builds the appropriate TelephonyClient (SmartFlowClient or MyOperatorClient)
+ * configured with the specific tenant's decrypted credentials.
  */
-export async function getSmartFlowClientForTenant(tenantId: string): Promise<{
+export async function getTelephonyClientForTenant(tenantId: string): Promise<{
   tenant: TenantRow;
-  client: SmartFlowClient;
+  client: TelephonyClient;
 }> {
   const rows = await db.select().from(tenants).where(eq(tenants.id, tenantId)).limit(1);
   const tenant = rows[0];
   if (!tenant) {
     throw new NotFoundError(`Tenant "${tenantId}" not found.`);
+  }
+
+  const provider = normalizeProvider(tenant.provider);
+
+  if (provider === "myoperator") {
+    const baseUrl = tenant.myoperatorBaseUrl || env.MYOPERATOR_BASE_URL;
+    const dbToken = tenant.myoperatorApiTokenEncrypted
+      ? decryptSecret(tenant.myoperatorApiTokenEncrypted)
+      : "";
+    if (dbToken) {
+      return { tenant, client: new MyOperatorClient({ baseUrl, token: dbToken }) };
+    }
+    if (tenant.name === env.DEFAULT_TENANT_NAME && env.MYOPERATOR_API_TOKEN) {
+      return { tenant, client: new MyOperatorClient({ baseUrl, token: env.MYOPERATOR_API_TOKEN }) };
+    }
+    throw new UnauthorizedError(
+      `MyOperator API token is not configured for account "${tenant.slug ?? tenant.name}".`
+    );
   }
 
   const baseUrl = tenant.smartfloBaseUrl || env.SMARTFLOW_BASE_URL;
@@ -605,7 +710,27 @@ export async function getSmartFlowClientForTenant(tenantId: string): Promise<{
   );
 }
 
+/**
+ * Backward-compatible alias for getTelephonyClientForTenant.
+ */
+export async function getSmartFlowClientForTenant(tenantId: string): Promise<{
+  tenant: TenantRow;
+  client: TelephonyClient;
+}> {
+  return getTelephonyClientForTenant(tenantId);
+}
+
 export function getWebhookSecretForTenant(tenant: TenantRow): string {
+  const provider = normalizeProvider(tenant.provider);
+  if (provider === "myoperator") {
+    if (tenant.myoperatorWebhookSecretEncrypted) {
+      return decryptSecret(tenant.myoperatorWebhookSecretEncrypted);
+    }
+    if (tenant.name === env.DEFAULT_TENANT_NAME) {
+      return env.MYOPERATOR_WEBHOOK_SECRET;
+    }
+    return "";
+  }
   if (tenant.smartfloWebhookSecretEncrypted) {
     return decryptSecret(tenant.smartfloWebhookSecretEncrypted);
   }
@@ -616,22 +741,27 @@ export function getWebhookSecretForTenant(tenant: TenantRow): string {
 }
 
 /**
- * Returns all active tenants that have Smartflo credentials configured (in DB, or default env
- * only when no DB-configured active accounts exist).
+ * Returns all active tenants that have telephony credentials configured (Smartflo or MyOperator).
  */
 export async function listSyncableTenants(): Promise<TenantRow[]> {
   let activeTenants = await db.select().from(tenants).where(eq(tenants.active, true));
 
-  const withDbCreds = activeTenants.filter((t) =>
-    Boolean(t.smartfloApiKeyEncrypted || (t.smartfloEmailEncrypted && t.smartfloPasswordEncrypted))
-  );
+  const withDbCreds = activeTenants.filter((t) => {
+    const provider = normalizeProvider(t.provider);
+    if (provider === "myoperator") {
+      return Boolean(t.myoperatorApiTokenEncrypted);
+    }
+    return Boolean(t.smartfloApiKeyEncrypted || (t.smartfloEmailEncrypted && t.smartfloPasswordEncrypted));
+  });
   if (withDbCreds.length > 0) {
     return withDbCreds;
   }
 
   // Fallback for single-tenant env-only deployments with no DB credentials yet
   const hasGlobalEnvCreds = Boolean(
-    env.SMARTFLOW_API_KEY || (env.SMARTFLOW_EMAIL && env.SMARTFLOW_PASSWORD)
+    env.SMARTFLOW_API_KEY ||
+      (env.SMARTFLOW_EMAIL && env.SMARTFLOW_PASSWORD) ||
+      env.MYOPERATOR_API_TOKEN
   );
   if (!hasGlobalEnvCreds) {
     return [];

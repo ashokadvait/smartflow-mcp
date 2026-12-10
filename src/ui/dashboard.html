@@ -710,19 +710,41 @@
             <input type="text" id="editOrgSlug" placeholder="org-slug" />
           </div>
           <div class="form-field">
+            <label>Telephony Provider</label>
+            <select id="editOrgProvider">
+              <option value="smartflo">Smartflo (Tata Tele)</option>
+              <option value="myoperator">MyOperator</option>
+            </select>
+          </div>
+          <div class="form-field">
             <label>Timezone</label>
             <input type="text" id="editOrgTz" value="Asia/Kolkata" />
           </div>
-          <div class="form-field">
+          <div class="form-field edit-smartflo-field">
             <label>Smartflo Portal API Token</label>
             <div style="display:flex;gap:6px;">
               <input type="password" id="editOrgApiKey" placeholder="Paste Smartflo API token..." style="flex:1;" />
               <button type="button" id="toggleEditApiKeyBtn" class="sm">Show</button>
             </div>
           </div>
-          <div class="form-field">
+          <div class="form-field edit-smartflo-field">
             <label>Smartflo Email (optional)</label>
             <input type="email" id="editOrgEmail" placeholder="user@org.com" />
+          </div>
+          <div class="form-field edit-myoperator-field" style="display:none;">
+            <label>MyOperator Calling API Token</label>
+            <div style="display:flex;gap:6px;">
+              <input type="password" id="editOrgMyOpToken" placeholder="Paste MyOperator API token..." style="flex:1;" />
+              <button type="button" id="toggleEditMyOpTokenBtn" class="sm">Show</button>
+            </div>
+          </div>
+          <div class="form-field edit-myoperator-field" style="display:none;">
+            <label>MyOperator Company ID (optional)</label>
+            <input type="text" id="editOrgMyOpCompanyId" placeholder="e.g. 6836cad944e39380" />
+          </div>
+          <div class="form-field edit-myoperator-field" style="display:none;">
+            <label>MyOperator Webhook Secret (optional)</label>
+            <input type="password" id="editOrgMyOpWebhookSecret" placeholder="Optional webhook secret" />
           </div>
           <div class="form-field">
             <label>Status</label>
@@ -739,7 +761,7 @@
 
       <div class="card" style="margin-bottom:14px;background:var(--surface-2);">
         <h2 style="font-size:0.92rem;margin-bottom:10px;">
-          <span>Add Smartflo Organization</span>
+          <span>Add Telephony Organization</span>
           <span class="muted">Credentials are encrypted with AES-256-GCM</span>
         </h2>
         <div class="form-grid">
@@ -752,20 +774,46 @@
             <input type="text" id="newOrgSlug" placeholder="e.g. acme-clinic" />
           </div>
           <div class="form-field">
+            <label>Telephony Provider</label>
+            <select id="newOrgProvider">
+              <option value="smartflo">Smartflo (Tata Tele)</option>
+              <option value="myoperator">MyOperator</option>
+            </select>
+          </div>
+          <div class="form-field">
             <label>Timezone</label>
             <input type="text" id="newOrgTz" value="Asia/Kolkata" />
           </div>
-          <div class="form-field">
+          <div class="form-field new-smartflo-field">
             <label>Smartflo Portal API Token</label>
             <input type="password" id="newOrgApiKey" placeholder="Paste Smartflo API token..." />
           </div>
-          <div class="form-field">
+          <div class="form-field new-smartflo-field">
             <label>Or Smartflo Email (optional)</label>
             <input type="email" id="newOrgEmail" placeholder="user@org.com" />
           </div>
-          <div class="form-field">
+          <div class="form-field new-smartflo-field">
             <label>Or Smartflo Password (optional)</label>
             <input type="password" id="newOrgPassword" placeholder="Password" />
+          </div>
+          <div class="form-field new-myoperator-field" style="display:none;">
+            <label>MyOperator Calling API Token *</label>
+            <input type="password" id="newOrgMyOpToken" placeholder="Paste MyOperator Calling API token..." />
+          </div>
+          <div class="form-field new-myoperator-field" style="display:none;">
+            <label>MyOperator Company ID (optional)</label>
+            <input type="text" id="newOrgMyOpCompanyId" placeholder="e.g. 6836cad944e39380" />
+          </div>
+          <div class="form-field new-myoperator-field" style="display:none;">
+            <label>MyOperator Webhook Secret (optional)</label>
+            <input type="password" id="newOrgMyOpWebhookSecret" placeholder="Optional webhook secret" />
+          </div>
+        </div>
+        <div id="newMyOpHint" class="banner" style="display:none;margin:0 0 12px;padding:10px 12px;font-size:0.8rem;">
+          <div>
+            <b>MyOperator Setup:</b> Find your Calling API Token in <i>MyOperator Panel → APIs &amp; Webhook → Calling APIs → Endpoint Details</i>.<br />
+            Webhook URL (subscribe to <code>call.summary</code> &amp; <code>disposition</code>):
+            <code id="newMyOpWebhookPreview"></code>
           </div>
         </div>
         <div style="display:flex;justify-content:flex-end;gap:8px;">
@@ -783,8 +831,9 @@
             <thead>
               <tr>
                 <th>Organization</th>
+                <th>Provider</th>
                 <th>Slug</th>
-                <th>Smartflo Auth</th>
+                <th>Auth</th>
                 <th>Status</th>
                 <th>Actions</th>
               </tr>
@@ -1550,21 +1599,30 @@
               const keyBtnHtml = existingKey
                 ? `<button class="sm primary" data-show-key="${escapeHtml(existingKey.id)}">Show Claude Key</button>`
                 : `<button class="sm primary" data-gen-key="${escapeHtml(slug)}" data-org-name="${escapeHtml(a.name)}">Generate Claude Key</button>`;
+              const providerLabel = a.provider === "myoperator" ? "MyOperator" : "Smartflo";
+              const providerBadgeClass = a.provider === "myoperator" ? "blue" : "gray";
+              const webhookPath = a.provider === "myoperator"
+                ? `/api/v1/webhooks/myoperator/${encodeURIComponent(slug)}`
+                : `/api/v1/webhooks/smartflow/${encodeURIComponent(slug)}`;
+              const hasAuth = a.hasCredentials ?? a.hasSmartfloCredentials;
               return `
                 <tr>
                   <td><b>${escapeHtml(a.name)}</b></td>
+                  <td><span class="badge ${providerBadgeClass}">${providerLabel}</span></td>
                   <td><code>${escapeHtml(slug)}</code></td>
-                  <td>${a.hasSmartfloCredentials ? `<span class="badge green">Configured</span>` : `<span class="badge amber">Missing</span>`}</td>
+                  <td>${hasAuth ? `<span class="badge green">Configured</span>` : `<span class="badge amber">Missing</span>`}</td>
                   <td>${a.active ? `<span class="badge green">Active</span>` : `<span class="badge gray">Inactive</span>`}</td>
                   <td style="display:flex;gap:6px;flex-wrap:wrap;">
                     <button class="sm" data-switch-org="${escapeHtml(slug)}">Switch</button>
                     <button class="sm" data-edit-org="${escapeHtml(a.id)}">Edit</button>
+                    <button class="sm" data-test-org="${escapeHtml(a.id)}" data-org-name="${escapeHtml(a.name)}">Test</button>
+                    <button class="sm" data-copy-webhook="${escapeHtml(webhookPath)}">Webhook URL</button>
                     ${keyBtnHtml}
                   </td>
                 </tr>`;
             })
             .join("")
-        : `<tr><td colspan="5" class="muted">No organizations found.</td></tr>`;
+        : `<tr><td colspan="6" class="muted">No organizations found.</td></tr>`;
 
       document.querySelectorAll("button[data-switch-org]").forEach((btn) => {
         btn.addEventListener("click", () => {
@@ -1573,6 +1631,40 @@
           document.getElementById("accountsModal").classList.remove("open");
           document.getElementById("departmentFilter").value = "";
           clearCrossFilter(true);
+        });
+      });
+
+      document.querySelectorAll("button[data-test-org]").forEach((btn) => {
+        btn.addEventListener("click", async () => {
+          const targetId = btn.dataset.testOrg;
+          const orgName = btn.dataset.orgName || targetId;
+          btn.disabled = true;
+          btn.textContent = "Testing...";
+          try {
+            const res = await apiFetch(`/api/v1/accounts/${encodeURIComponent(targetId)}/test-connection`, {
+              method: "POST",
+              skipAccountHeader: true,
+              body: JSON.stringify({}),
+            });
+            showAccountsMsg(`Connection OK for "${orgName}" (${res.provider}) — fetched ${res.agentsFound} agent(s).`);
+          } catch (e) {
+            showAccountsMsg(`Connection test failed for "${orgName}": ${e.message}`, true);
+          } finally {
+            btn.disabled = false;
+            btn.textContent = "Test";
+          }
+        });
+      });
+
+      document.querySelectorAll("button[data-copy-webhook]").forEach((btn) => {
+        btn.addEventListener("click", async () => {
+          const fullUrl = `${window.location.origin}${btn.dataset.copyWebhook}`;
+          try {
+            await navigator.clipboard.writeText(fullUrl);
+            showAccountsMsg(`Copied webhook URL: ${fullUrl}`);
+          } catch {
+            showAccountsMsg(`Webhook URL: ${fullUrl}`);
+          }
         });
       });
 
@@ -1588,12 +1680,20 @@
             document.getElementById("editOrgOldSlug").value = creds.slug || creds.id;
             document.getElementById("editOrgName").value = creds.name || "";
             document.getElementById("editOrgSlug").value = creds.slug || "";
+            document.getElementById("editOrgProvider").value = creds.provider === "myoperator" ? "myoperator" : "smartflo";
+            toggleProviderFields("edit", document.getElementById("editOrgProvider").value);
             document.getElementById("editOrgTz").value = creds.timezone || "Asia/Kolkata";
             const apiKeyInput = document.getElementById("editOrgApiKey");
             apiKeyInput.type = "password";
             apiKeyInput.value = creds.smartfloApiKey || "";
             document.getElementById("toggleEditApiKeyBtn").textContent = "Show";
             document.getElementById("editOrgEmail").value = creds.smartfloEmail || "";
+            const myopTokenInput = document.getElementById("editOrgMyOpToken");
+            myopTokenInput.type = "password";
+            myopTokenInput.value = creds.myoperatorApiToken || "";
+            document.getElementById("toggleEditMyOpTokenBtn").textContent = "Show";
+            document.getElementById("editOrgMyOpCompanyId").value = creds.myoperatorCompanyId || "";
+            document.getElementById("editOrgMyOpWebhookSecret").value = creds.myoperatorWebhookSecret || "";
             document.getElementById("editOrgActive").value = creds.active ? "true" : "false";
             document.getElementById("editOrgCard").style.display = "block";
             document.getElementById("editOrgName").focus();
@@ -1691,8 +1791,43 @@
       document.getElementById("editOrgCard").style.display = "none";
     });
 
+    function updateMyOpWebhookPreview() {
+      const slug = (document.getElementById("newOrgSlug").value.trim() || "<account-slug>");
+      const el = document.getElementById("newMyOpWebhookPreview");
+      if (el) el.textContent = `${window.location.origin}/api/v1/webhooks/myoperator/${slug}`;
+    }
+
+    function toggleProviderFields(prefix, provider) {
+      const isMyOp = provider === "myoperator";
+      document.querySelectorAll(`.${prefix}-smartflo-field`).forEach((el) => {
+        el.style.display = isMyOp ? "none" : "flex";
+      });
+      document.querySelectorAll(`.${prefix}-myoperator-field`).forEach((el) => {
+        el.style.display = isMyOp ? "flex" : "none";
+      });
+      if (prefix === "new") {
+        const hint = document.getElementById("newMyOpHint");
+        if (hint) hint.style.display = isMyOp ? "flex" : "none";
+        updateMyOpWebhookPreview();
+      }
+    }
+
+    document.getElementById("newOrgProvider").addEventListener("change", (ev) => {
+      toggleProviderFields("new", ev.target.value);
+    });
+    document.getElementById("editOrgProvider").addEventListener("change", (ev) => {
+      toggleProviderFields("edit", ev.target.value);
+    });
+
     document.getElementById("toggleEditApiKeyBtn").addEventListener("click", (ev) => {
       const input = document.getElementById("editOrgApiKey");
+      const showing = input.type === "text";
+      input.type = showing ? "password" : "text";
+      ev.target.textContent = showing ? "Show" : "Hide";
+    });
+
+    document.getElementById("toggleEditMyOpTokenBtn").addEventListener("click", (ev) => {
+      const input = document.getElementById("editOrgMyOpToken");
       const showing = input.type === "text";
       input.type = showing ? "password" : "text";
       ev.target.textContent = showing ? "Show" : "Hide";
@@ -1704,9 +1839,13 @@
       const oldSlug = document.getElementById("editOrgOldSlug").value;
       const name = document.getElementById("editOrgName").value.trim();
       const slug = document.getElementById("editOrgSlug").value.trim();
+      const provider = document.getElementById("editOrgProvider").value;
       const timezone = document.getElementById("editOrgTz").value.trim() || "Asia/Kolkata";
       const smartfloApiKey = document.getElementById("editOrgApiKey").value.trim();
       const smartfloEmail = document.getElementById("editOrgEmail").value.trim();
+      const myoperatorApiToken = document.getElementById("editOrgMyOpToken").value.trim();
+      const myoperatorCompanyId = document.getElementById("editOrgMyOpCompanyId").value.trim();
+      const myoperatorWebhookSecret = document.getElementById("editOrgMyOpWebhookSecret").value.trim();
       const active = document.getElementById("editOrgActive").value === "true";
 
       if (!name) {
@@ -1717,10 +1856,16 @@
       btn.disabled = true;
       btn.textContent = "Saving...";
       try {
-        const payload = { name, timezone, active };
+        const payload = { name, provider, timezone, active };
         if (slug) payload.slug = slug;
-        if (smartfloApiKey) payload.smartfloApiKey = smartfloApiKey;
-        if (smartfloEmail) payload.smartfloEmail = smartfloEmail;
+        if (provider === "myoperator") {
+          if (myoperatorApiToken) payload.myoperatorApiToken = myoperatorApiToken;
+          payload.myoperatorCompanyId = myoperatorCompanyId || null;
+          if (myoperatorWebhookSecret) payload.myoperatorWebhookSecret = myoperatorWebhookSecret;
+        } else {
+          if (smartfloApiKey) payload.smartfloApiKey = smartfloApiKey;
+          if (smartfloEmail) payload.smartfloEmail = smartfloEmail;
+        }
 
         const updated = await apiFetch(`/api/v1/accounts/${encodeURIComponent(id)}`, {
           method: "PATCH",
@@ -1755,25 +1900,36 @@
           .replace(/[^a-z0-9]+/g, "-")
           .replace(/^-+|-+$/g, "");
       }
+      updateMyOpWebhookPreview();
     });
     document.getElementById("newOrgSlug").addEventListener("input", (ev) => {
       ev.target.dataset.touched = ev.target.value ? "1" : "";
+      updateMyOpWebhookPreview();
     });
 
     document.getElementById("createOrgBtn").addEventListener("click", async (ev) => {
       const btn = ev.target;
       const name = document.getElementById("newOrgName").value.trim();
       const slug = document.getElementById("newOrgSlug").value.trim();
+      const provider = document.getElementById("newOrgProvider").value;
       const timezone = document.getElementById("newOrgTz").value.trim() || "Asia/Kolkata";
       const smartfloApiKey = document.getElementById("newOrgApiKey").value.trim();
       const smartfloEmail = document.getElementById("newOrgEmail").value.trim();
       const smartfloPassword = document.getElementById("newOrgPassword").value;
+      const myoperatorApiToken = document.getElementById("newOrgMyOpToken").value.trim();
+      const myoperatorCompanyId = document.getElementById("newOrgMyOpCompanyId").value.trim();
+      const myoperatorWebhookSecret = document.getElementById("newOrgMyOpWebhookSecret").value.trim();
 
       if (!name) {
         showAccountsMsg("Organization Name is required.", true);
         return;
       }
-      if (!smartfloApiKey && !(smartfloEmail && smartfloPassword)) {
+      if (provider === "myoperator") {
+        if (!myoperatorApiToken) {
+          showAccountsMsg("Provide a MyOperator Calling API Token.", true);
+          return;
+        }
+      } else if (!smartfloApiKey && !(smartfloEmail && smartfloPassword)) {
         showAccountsMsg("Provide either a Smartflo Portal API Token or Smartflo Email + Password.", true);
         return;
       }
@@ -1781,11 +1937,17 @@
       btn.disabled = true;
       btn.textContent = "Adding...";
       try {
-        const payload = { name, timezone };
+        const payload = { name, provider, timezone };
         if (slug) payload.slug = slug;
-        if (smartfloApiKey) payload.smartfloApiKey = smartfloApiKey;
-        if (smartfloEmail) payload.smartfloEmail = smartfloEmail;
-        if (smartfloPassword) payload.smartfloPassword = smartfloPassword;
+        if (provider === "myoperator") {
+          payload.myoperatorApiToken = myoperatorApiToken;
+          if (myoperatorCompanyId) payload.myoperatorCompanyId = myoperatorCompanyId;
+          if (myoperatorWebhookSecret) payload.myoperatorWebhookSecret = myoperatorWebhookSecret;
+        } else {
+          if (smartfloApiKey) payload.smartfloApiKey = smartfloApiKey;
+          if (smartfloEmail) payload.smartfloEmail = smartfloEmail;
+          if (smartfloPassword) payload.smartfloPassword = smartfloPassword;
+        }
 
         const created = await apiFetch("/api/v1/accounts", {
           method: "POST",
@@ -1798,7 +1960,10 @@
         document.getElementById("newOrgApiKey").value = "";
         document.getElementById("newOrgEmail").value = "";
         document.getElementById("newOrgPassword").value = "";
-        showAccountsMsg(`Added organization "${created.name}" (${created.slug}). You can now switch to it or generate its Claude API key.`);
+        document.getElementById("newOrgMyOpToken").value = "";
+        document.getElementById("newOrgMyOpCompanyId").value = "";
+        document.getElementById("newOrgMyOpWebhookSecret").value = "";
+        showAccountsMsg(`Added ${provider === "myoperator" ? "MyOperator" : "Smartflo"} organization "${created.name}" (${created.slug}). You can now switch to it or generate its Claude API key.`);
         await loadAccountsContext();
         await refreshAccountsModal();
       } catch (e) {

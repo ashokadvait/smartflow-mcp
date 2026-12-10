@@ -4,6 +4,7 @@ import { SmartFlowApiError } from "../../utils/errors.js";
 import { logger } from "../../utils/logger.js";
 import { SmartFlowAuthManager } from "./auth.js";
 import { mapSmartfloCallRecord, mapSmartfloUser } from "./mappers.js";
+import type { TelephonyClient } from "../telephony.js";
 import type {
   SmartFlowAgent,
   SmartFlowCall,
@@ -27,7 +28,8 @@ export interface GetCallsResult {
   hasMore: boolean;
 }
 
-export class SmartFlowClient {
+export class SmartFlowClient implements TelephonyClient {
+  public readonly provider = "smartflo" as const;
   private readonly baseUrl: string;
   private readonly auth: SmartFlowAuthManager;
   private readonly minIntervalMs: number;
