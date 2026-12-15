@@ -644,7 +644,7 @@ export function buildApp() {
       .object({
         account: z.string().max(120).optional(),
         windowMinutes: z.coerce.number().int().min(5).max(1440).default(60),
-        processLimit: z.coerce.number().int().min(0).max(100).default(25),
+        processLimit: z.coerce.number().int().min(0).max(100).default(40),
         timeBudgetMs: z.coerce.number().int().min(5000).max(240000).optional(),
         reserveAnalysisTokens: z.coerce
           .number()
@@ -723,6 +723,7 @@ export function buildApp() {
       let remaining = 0;
       let stoppedByTimeBudget = false;
       let stoppedByQuota = false;
+      let transcriptionRateLimited = false;
       let analysisRateLimited = false;
 
       if (params.processLimit > 0 && tenantsToSync.length > 0) {
@@ -736,74 +737,171 @@ export function buildApp() {
           logger.info({ reason: quota.blockedReason }, "Skipping cron inline processing: daily/hourly quota reached");
         } else {
           const tenantIds = tenantsToSync.map((t) => t.id);
-          const pending = await db
-            .select({
-              callId: calls.id,
-              tenantId: calls.tenantId,
-              startedAt: calls.startedAt,
-            })
-            .from(calls)
-            .innerJoin(recordings, eq(recordings.callId, calls.id))
-            .leftJoin(callAnalyses, eq(callAnalyses.callId, calls.id))
-            .where(
-              params.transcribeOnly
-                ? and(
-                    inArray(calls.tenantId, tenantIds),
-                    eq(calls.status, "answered"),
-                    sql`${recordings.status} != 'failed'`,
-                    sql`${recordings.status} != 'missing'`,
-                    sql`not exists (select 1 from transcripts t where t.call_id = ${calls.id} and t.status = 'completed')`
-                  )
-                : and(
-                    inArray(calls.tenantId, tenantIds),
-                    eq(calls.status, "answered"),
-                    sql`${recordings.status} != 'failed'`,
-                    sql`${recordings.status} != 'missing'`,
-                    isNull(callAnalyses.id)
-                  )
-            )
-            .orderBy(desc(calls.startedAt))
-            .limit(100);
-
           const liveCutoffMs = Date.now() - params.liveWindowHours * 60 * 60 * 1000;
           let remainingTranscriptions = quota.transcriptions.remaining;
           let remainingAnalyses = quota.analyses.remaining;
           let remainingAnalysisTokens = quota.analysisTokens.remaining;
           const estTokensPerAnalysis = quota.analysisTokens.estimatedPerAnalysis;
 
-          const maxByQuota = params.transcribeOnly
-            ? Math.min(params.processLimit, remainingTranscriptions)
-            : Math.min(params.processLimit, Math.max(remainingTranscriptions, remainingAnalyses));
-          const batch = pending.slice(0, maxByQuota);
+          // Pass 1 (highest priority): Always transcribe the latest untranscribed calls first
+          // so already-transcribed/unanalyzed calls can never starve live transcription.
+          let pendingUntranscribedCount = 0;
+          if (quota.canTranscribe && remainingTranscriptions > 0) {
+            const pendingUntranscribed = await db
+              .select({
+                callId: calls.id,
+                tenantId: calls.tenantId,
+                startedAt: calls.startedAt,
+              })
+              .from(calls)
+              .innerJoin(recordings, eq(recordings.callId, calls.id))
+              .where(
+                and(
+                  inArray(calls.tenantId, tenantIds),
+                  eq(calls.status, "answered"),
+                  sql`${recordings.status} != 'failed'`,
+                  sql`${recordings.status} != 'missing'`,
+                  sql`not exists (select 1 from transcripts t where t.call_id = ${calls.id} and t.status = 'completed')`
+                )
+              )
+              .orderBy(desc(calls.startedAt))
+              .limit(100);
 
-          for (const item of batch) {
-            if (Date.now() - startedAt >= effectiveTimeBudgetMs) {
-              stoppedByTimeBudget = true;
-              break;
-            }
-            const isLiveCall = item.startedAt.getTime() >= liveCutoffMs;
-            const allowAnalysis =
-              !params.transcribeOnly &&
-              !analysisRateLimited &&
-              remainingAnalyses > 0 &&
-              canAnalyzeWithTokenReserve({
-                remainingAnalysisTokens,
-                estimatedTokensPerAnalysis: estTokensPerAnalysis,
-                liveReserveTokens: params.reserveAnalysisTokens,
-                isLiveCall,
-              });
+            pendingUntranscribedCount = pendingUntranscribed.length;
+            const trBatch = pendingUntranscribed.slice(
+              0,
+              Math.min(params.processLimit, remainingTranscriptions)
+            );
 
-            attempted += 1;
-            try {
-              if (quota.canTranscribe && remainingTranscriptions > 0) {
-                await transcribeCallRecording(item.callId, { cleanupAudio });
-                transcribed += 1;
-                remainingTranscriptions -= 1;
+            for (const item of trBatch) {
+              if (Date.now() - startedAt >= effectiveTimeBudgetMs) {
+                stoppedByTimeBudget = true;
+                break;
               }
-              if (allowAnalysis) {
+              if (transcriptionRateLimited) {
+                break;
+              }
+              const isLiveCall = item.startedAt.getTime() >= liveCutoffMs;
+              const allowAnalysis =
+                !params.transcribeOnly &&
+                !analysisRateLimited &&
+                remainingAnalyses > 0 &&
+                canAnalyzeWithTokenReserve({
+                  remainingAnalysisTokens,
+                  estimatedTokensPerAnalysis: estTokensPerAnalysis,
+                  liveReserveTokens: params.reserveAnalysisTokens,
+                  isLiveCall,
+                });
+
+              attempted += 1;
+              try {
+                try {
+                  await transcribeCallRecording(item.callId, { cleanupAudio });
+                  transcribed += 1;
+                  remainingTranscriptions -= 1;
+                } catch (err) {
+                  const classified = classifyRateLimitError(err);
+                  if (classified.kind === "daily_limit" || classified.kind === "hourly_limit") {
+                    transcriptionRateLimited = true;
+                    stoppedByQuota = true;
+                    logger.warn(
+                      { callId: item.callId, kind: classified.kind, err },
+                      "Stopping cron inline transcription due to provider quota limit"
+                    );
+                    break;
+                  }
+                  throw err;
+                }
+
+                if (allowAnalysis) {
+                  try {
+                    await analyzeCallTranscript(item.callId);
+                    analyzed += 1;
+                    remainingAnalyses -= 1;
+                    remainingAnalysisTokens = Math.max(
+                      0,
+                      remainingAnalysisTokens - estTokensPerAnalysis
+                    );
+                  } catch (err) {
+                    const classified = classifyRateLimitError(err);
+                    if (classified.kind === "daily_limit" || classified.kind === "hourly_limit") {
+                      analysisRateLimited = true;
+                      stoppedByQuota = true;
+                      logger.warn(
+                        { callId: item.callId, kind: classified.kind, err },
+                        "Stopping cron inline analysis due to provider quota limit; continuing transcriptions"
+                      );
+                    } else {
+                      throw err;
+                    }
+                  }
+                } else if (!params.transcribeOnly && !isLiveCall && !analysisRateLimited) {
+                  skippedAnalysisReserve += 1;
+                }
+                processed += 1;
+              } catch (err) {
+                failed += 1;
+                logger.warn({ callId: item.callId, err }, "Cron inline call processing failed");
+              }
+            }
+          }
+
+          // Pass 2: Analyze already-transcribed calls (newest first), respecting live-call token reserve.
+          if (
+            !params.transcribeOnly &&
+            !stoppedByTimeBudget &&
+            !analysisRateLimited &&
+            remainingAnalyses > 0 &&
+            remainingAnalysisTokens >= estTokensPerAnalysis
+          ) {
+            const analysisSlotsLeft = Math.max(0, params.processLimit - analyzed);
+            if (analysisSlotsLeft > 0) {
+              const pendingAnalysis = await db
+                .select({
+                  callId: calls.id,
+                  tenantId: calls.tenantId,
+                  startedAt: calls.startedAt,
+                })
+                .from(calls)
+                .leftJoin(callAnalyses, eq(callAnalyses.callId, calls.id))
+                .where(
+                  and(
+                    inArray(calls.tenantId, tenantIds),
+                    eq(calls.status, "answered"),
+                    isNull(callAnalyses.id),
+                    sql`exists (select 1 from transcripts t where t.call_id = ${calls.id} and t.status = 'completed')`
+                  )
+                )
+                .orderBy(desc(calls.startedAt))
+                .limit(analysisSlotsLeft);
+
+              for (const item of pendingAnalysis) {
+                if (Date.now() - startedAt >= effectiveTimeBudgetMs) {
+                  stoppedByTimeBudget = true;
+                  break;
+                }
+                if (analysisRateLimited || remainingAnalyses <= 0) {
+                  break;
+                }
+                const isLiveCall = item.startedAt.getTime() >= liveCutoffMs;
+                const allowAnalysis = canAnalyzeWithTokenReserve({
+                  remainingAnalysisTokens,
+                  estimatedTokensPerAnalysis: estTokensPerAnalysis,
+                  liveReserveTokens: params.reserveAnalysisTokens,
+                  isLiveCall,
+                });
+                if (!allowAnalysis) {
+                  if (!isLiveCall) skippedAnalysisReserve += 1;
+                  // Ordered newest -> oldest: once we hit old calls below reserve, all remaining are older too.
+                  if (!isLiveCall) break;
+                  continue;
+                }
+
+                attempted += 1;
                 try {
                   await analyzeCallTranscript(item.callId);
                   analyzed += 1;
+                  processed += 1;
                   remainingAnalyses -= 1;
                   remainingAnalysisTokens = Math.max(
                     0,
@@ -816,22 +914,18 @@ export function buildApp() {
                     stoppedByQuota = true;
                     logger.warn(
                       { callId: item.callId, kind: classified.kind, err },
-                      "Stopping cron inline analysis due to provider quota limit; continuing transcriptions"
+                      "Stopping cron inline analysis due to provider quota limit"
                     );
-                  } else {
-                    throw err;
+                    break;
                   }
+                  failed += 1;
+                  logger.warn({ callId: item.callId, err }, "Cron inline call analysis failed");
                 }
-              } else if (!params.transcribeOnly && !isLiveCall && !analysisRateLimited) {
-                skippedAnalysisReserve += 1;
               }
-              processed += 1;
-            } catch (err) {
-              failed += 1;
-              logger.warn({ callId: item.callId, err }, "Cron inline call processing failed");
             }
           }
-          remaining = Math.max(0, pending.length - attempted);
+
+          remaining = Math.max(0, pendingUntranscribedCount - transcribed);
         }
       }
 
