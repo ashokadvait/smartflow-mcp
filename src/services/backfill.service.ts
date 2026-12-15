@@ -226,6 +226,11 @@ export interface BatchWorkerOptions {
    */
   reserveRequests?: number;
   /**
+   * Daily LLM analysis tokens reserved exclusively for live/daily calls.
+   * Historical analysis stops once remaining daily analysis tokens drop to <= reserveAnalysisTokens.
+   */
+  reserveAnalysisTokens?: number;
+  /**
    * Optional per-run audio seconds cap (e.g. 3000s per serverless chunk to stay well under hourly limits).
    */
   maxAudioSeconds?: number;
@@ -363,9 +368,13 @@ export interface BackfillProgressStatus {
   backfillBudget: {
     reserveAudioSeconds: number;
     reserveRequests: number;
+    reserveAnalysisTokens: number;
     dailyBackfillCapAudioSeconds: number;
+    dailyBackfillCapAnalysisTokens: number;
     availableBackfillAudioSecondsToday: number;
     availableBackfillRequestsToday: number;
+    availableBackfillAnalysisTokensToday: number;
+    availableBackfillAnalysesToday: number;
     chunkMaxAudioSeconds: number;
   };
   totals: {
@@ -384,6 +393,7 @@ export async function getBackfillProgressStatus(
   overrides?: Partial<QuotaLimits> & {
     reserveAudioSeconds?: number;
     reserveRequests?: number;
+    reserveAnalysisTokens?: number;
   }
 ): Promise<BackfillProgressStatus> {
   const limits = getDefaultQuotaLimits(overrides);
@@ -392,10 +402,16 @@ export async function getBackfillProgressStatus(
     overrides?.reserveAudioSeconds ?? env.BACKFILL_LIVE_RESERVE_AUDIO_SECONDS;
   const reserveRequests =
     overrides?.reserveRequests ?? env.BACKFILL_LIVE_RESERVE_REQUESTS;
+  const reserveAnalysisTokens =
+    overrides?.reserveAnalysisTokens ?? env.BACKFILL_LIVE_RESERVE_ANALYSIS_TOKENS;
 
   const dailyBackfillCapAudioSeconds = Math.max(
     1,
     limits.dailyAudioSeconds - reserveAudioSeconds
+  );
+  const dailyBackfillCapAnalysisTokens = Math.max(
+    0,
+    limits.dailyAnalysisTokens - reserveAnalysisTokens
   );
   const availableBackfillAudioSecondsToday = Math.max(
     0,
@@ -404,6 +420,14 @@ export async function getBackfillProgressStatus(
   const availableBackfillRequestsToday = Math.max(
     0,
     quota.transcriptions.remaining - reserveRequests
+  );
+  const availableBackfillAnalysisTokensToday = Math.max(
+    0,
+    quota.analysisTokens.remaining - reserveAnalysisTokens
+  );
+  const availableBackfillAnalysesToday = Math.min(
+    quota.analyses.remaining,
+    Math.floor(availableBackfillAnalysisTokensToday / limits.estimatedTokensPerAnalysis)
   );
 
   const rows = await db.execute(sql`
@@ -501,9 +525,13 @@ export async function getBackfillProgressStatus(
     backfillBudget: {
       reserveAudioSeconds,
       reserveRequests,
+      reserveAnalysisTokens,
       dailyBackfillCapAudioSeconds,
+      dailyBackfillCapAnalysisTokens,
       availableBackfillAudioSecondsToday,
       availableBackfillRequestsToday,
+      availableBackfillAnalysisTokensToday,
+      availableBackfillAnalysesToday,
       chunkMaxAudioSeconds: env.BACKFILL_CHUNK_MAX_AUDIO_SECONDS,
     },
     totals: {
@@ -570,6 +598,8 @@ export async function runDailyBatchWorkerPool(
     options.reserveAudioSeconds ?? env.BACKFILL_LIVE_RESERVE_AUDIO_SECONDS;
   const reserveRequests =
     options.reserveRequests ?? env.BACKFILL_LIVE_RESERVE_REQUESTS;
+  const reserveAnalysisTokens =
+    options.reserveAnalysisTokens ?? env.BACKFILL_LIVE_RESERVE_ANALYSIS_TOKENS;
 
   const activeTenants = options.account
     ? await getTenantByIdentifier(options.account).then((t) => {
@@ -667,6 +697,14 @@ export async function runDailyBatchWorkerPool(
     0,
     quotaBefore.audioSecondsDaily.remaining - reserveAudioSeconds
   );
+  const availableAnalysisTokensForBackfill = Math.max(
+    0,
+    quotaBefore.analysisTokens.remaining - reserveAnalysisTokens
+  );
+  const availableAnalysesForBackfill = Math.min(
+    quotaBefore.analyses.remaining,
+    Math.floor(availableAnalysisTokensForBackfill / limits.estimatedTokensPerAnalysis)
+  );
   const availableAudioHourly = quotaBefore.audioSecondsHourly.remaining;
   const availableChunkAudio =
     options.maxAudioSeconds !== undefined
@@ -674,10 +712,11 @@ export async function runDailyBatchWorkerPool(
       : Math.min(availableAudioDailyForBackfill, availableAudioHourly);
 
   // Check if quota or live reserve is already reached before fetching batch
-  const blockedByLiveReserve =
-    options.transcribeOnly &&
-    quotaBefore.canTranscribe &&
-    (availableTranscriptionsForBackfill <= 0 || availableAudioDailyForBackfill <= 0);
+  const blockedByLiveReserve = options.transcribeOnly
+    ? quotaBefore.canTranscribe &&
+      (availableTranscriptionsForBackfill <= 0 || availableAudioDailyForBackfill <= 0)
+    : (quotaBefore.canAnalyze && availableAnalysesForBackfill <= 0) ||
+      (quotaBefore.canTranscribe && availableAudioDailyForBackfill <= 0);
 
   const canDoWork = options.transcribeOnly
     ? quotaBefore.canTranscribe &&
@@ -685,7 +724,7 @@ export async function runDailyBatchWorkerPool(
       availableAudioDailyForBackfill > 0 &&
       availableChunkAudio > 0
     : quotaBefore.canAnalyze &&
-      (quotaBefore.canTranscribe || true) &&
+      availableAnalysesForBackfill > 0 &&
       availableAudioDailyForBackfill > 0;
 
   if (!canDoWork) {
@@ -716,7 +755,7 @@ export async function runDailyBatchWorkerPool(
   const maxAffordableByQuota = options.transcribeOnly
     ? availableTranscriptionsForBackfill
     : Math.min(
-        quotaBefore.analyses.remaining,
+        availableAnalysesForBackfill,
         Math.max(availableTranscriptionsForBackfill, 1)
       );
 
@@ -809,7 +848,7 @@ export async function runDailyBatchWorkerPool(
   let remainingAudioDaily = availableAudioDailyForBackfill;
   let remainingAudioHourly = availableAudioHourly;
   let remainingChunkAudio = options.maxAudioSeconds ?? Number.POSITIVE_INFINITY;
-  let remainingAnalyses = quotaBefore.analyses.remaining;
+  let remainingAnalyses = availableAnalysesForBackfill;
 
   let circuitBreaker: "none" | BatchStoppedReason = "none";
 
@@ -912,7 +951,7 @@ export async function runDailyBatchWorkerPool(
 
       if (!options.transcribeOnly) {
         if (remainingAnalyses <= 0) {
-          circuitBreaker = "daily_limit";
+          circuitBreaker = reserveAnalysisTokens > 0 ? "live_reserve" : "daily_limit";
           skippedQuota += 1;
           options.onItemComplete?.({
             index: ++completedCount,
@@ -920,7 +959,10 @@ export async function runDailyBatchWorkerPool(
             callId: item.callId,
             account: accountLabel,
             status: "skipped_quota",
-            error: "Daily analysis quota budget reached",
+            error:
+              reserveAnalysisTokens > 0
+                ? "Live-call analysis token reserve reached"
+                : "Daily analysis quota budget reached",
           });
           break;
         }

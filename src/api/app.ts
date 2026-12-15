@@ -44,7 +44,11 @@ import {
 import { askCallAnalytics } from "../services/ask-analytics.service.js";
 import { recordToolAudit } from "../services/audit.service.js";
 import { getBackfillProgressStatus, runDailyBatchWorkerPool } from "../services/backfill.service.js";
-import { getDailyQuotaStatus } from "../services/quota.service.js";
+import {
+  canAnalyzeWithTokenReserve,
+  classifyRateLimitError,
+  getDailyQuotaStatus,
+} from "../services/quota.service.js";
 import { generateFullDailyReport } from "../services/report.service.js";
 import { syncCallsWindow, upsertNormalizedCall } from "../services/sync.service.js";
 import { DASHBOARD_HTML } from "../ui/dashboard-html.js";
@@ -642,6 +646,18 @@ export function buildApp() {
         windowMinutes: z.coerce.number().int().min(5).max(1440).default(60),
         processLimit: z.coerce.number().int().min(0).max(100).default(25),
         timeBudgetMs: z.coerce.number().int().min(5000).max(240000).optional(),
+        reserveAnalysisTokens: z.coerce
+          .number()
+          .int()
+          .min(0)
+          .max(50000000)
+          .default(env.BACKFILL_LIVE_RESERVE_ANALYSIS_TOKENS),
+        liveWindowHours: z.coerce
+          .number()
+          .int()
+          .min(1)
+          .max(168)
+          .default(env.LIVE_CALL_ANALYSIS_WINDOW_HOURS),
         transcribeOnly: z
           .union([z.boolean(), z.enum(["true", "false"])])
           .transform((v) => v === true || v === "true")
@@ -700,16 +716,20 @@ export function buildApp() {
 
       let attempted = 0;
       let processed = 0;
+      let transcribed = 0;
+      let analyzed = 0;
       let failed = 0;
+      let skippedAnalysisReserve = 0;
       let remaining = 0;
       let stoppedByTimeBudget = false;
       let stoppedByQuota = false;
+      let analysisRateLimited = false;
 
       if (params.processLimit > 0 && tenantsToSync.length > 0) {
         const quota = await getDailyQuotaStatus();
         const quotaBlocked = params.transcribeOnly
           ? !quota.canTranscribe
-          : !quota.canTranscribe || !quota.canAnalyze;
+          : !quota.canTranscribe && !quota.canAnalyze;
 
         if (quotaBlocked) {
           stoppedByQuota = true;
@@ -717,7 +737,11 @@ export function buildApp() {
         } else {
           const tenantIds = tenantsToSync.map((t) => t.id);
           const pending = await db
-            .select({ callId: calls.id, tenantId: calls.tenantId })
+            .select({
+              callId: calls.id,
+              tenantId: calls.tenantId,
+              startedAt: calls.startedAt,
+            })
             .from(calls)
             .innerJoin(recordings, eq(recordings.callId, calls.id))
             .leftJoin(callAnalyses, eq(callAnalyses.callId, calls.id))
@@ -741,24 +765,65 @@ export function buildApp() {
             .orderBy(desc(calls.startedAt))
             .limit(100);
 
+          const liveCutoffMs = Date.now() - params.liveWindowHours * 60 * 60 * 1000;
+          let remainingTranscriptions = quota.transcriptions.remaining;
+          let remainingAnalyses = quota.analyses.remaining;
+          let remainingAnalysisTokens = quota.analysisTokens.remaining;
+          const estTokensPerAnalysis = quota.analysisTokens.estimatedPerAnalysis;
+
           const maxByQuota = params.transcribeOnly
-            ? Math.min(params.processLimit, quota.transcriptions.remaining)
-            : Math.min(
-                params.processLimit,
-                quota.transcriptions.remaining,
-                quota.analyses.remaining
-              );
+            ? Math.min(params.processLimit, remainingTranscriptions)
+            : Math.min(params.processLimit, Math.max(remainingTranscriptions, remainingAnalyses));
           const batch = pending.slice(0, maxByQuota);
+
           for (const item of batch) {
             if (Date.now() - startedAt >= effectiveTimeBudgetMs) {
               stoppedByTimeBudget = true;
               break;
             }
+            const isLiveCall = item.startedAt.getTime() >= liveCutoffMs;
+            const allowAnalysis =
+              !params.transcribeOnly &&
+              !analysisRateLimited &&
+              remainingAnalyses > 0 &&
+              canAnalyzeWithTokenReserve({
+                remainingAnalysisTokens,
+                estimatedTokensPerAnalysis: estTokensPerAnalysis,
+                liveReserveTokens: params.reserveAnalysisTokens,
+                isLiveCall,
+              });
+
             attempted += 1;
             try {
-              await transcribeCallRecording(item.callId, { cleanupAudio });
-              if (!params.transcribeOnly) {
-                await analyzeCallTranscript(item.callId);
+              if (quota.canTranscribe && remainingTranscriptions > 0) {
+                await transcribeCallRecording(item.callId, { cleanupAudio });
+                transcribed += 1;
+                remainingTranscriptions -= 1;
+              }
+              if (allowAnalysis) {
+                try {
+                  await analyzeCallTranscript(item.callId);
+                  analyzed += 1;
+                  remainingAnalyses -= 1;
+                  remainingAnalysisTokens = Math.max(
+                    0,
+                    remainingAnalysisTokens - estTokensPerAnalysis
+                  );
+                } catch (err) {
+                  const classified = classifyRateLimitError(err);
+                  if (classified.kind === "daily_limit" || classified.kind === "hourly_limit") {
+                    analysisRateLimited = true;
+                    stoppedByQuota = true;
+                    logger.warn(
+                      { callId: item.callId, kind: classified.kind, err },
+                      "Stopping cron inline analysis due to provider quota limit; continuing transcriptions"
+                    );
+                  } else {
+                    throw err;
+                  }
+                }
+              } else if (!params.transcribeOnly && !isLiveCall && !analysisRateLimited) {
+                skippedAnalysisReserve += 1;
               }
               processed += 1;
             } catch (err) {
@@ -781,7 +846,11 @@ export function buildApp() {
         processing: {
           attempted,
           processed,
+          transcribed,
+          analyzed,
           failed,
+          skippedAnalysisReserve,
+          analysisRateLimited,
           remaining,
           stoppedByTimeBudget,
           stoppedByQuota,
@@ -840,6 +909,12 @@ export function buildApp() {
           .min(0)
           .max(10000)
           .default(env.BACKFILL_LIVE_RESERVE_REQUESTS),
+        reserveAnalysisTokens: z.coerce
+          .number()
+          .int()
+          .min(0)
+          .max(50000000)
+          .default(env.BACKFILL_LIVE_RESERVE_ANALYSIS_TOKENS),
         concurrency: z.coerce.number().int().min(1).max(6).default(env.TRANSCRIPTION_WORKER_CONCURRENCY),
         timeBudgetMs: z.coerce.number().int().min(10000).max(250000).optional(),
         excludeRecentMinutes: z.coerce.number().int().min(0).max(1440).default(15),
@@ -879,6 +954,7 @@ export function buildApp() {
         fairPerAccount: params.fairPerAccount,
         reserveAudioSeconds: params.reserveAudioSeconds,
         reserveRequests: params.reserveRequests,
+        reserveAnalysisTokens: params.reserveAnalysisTokens,
         maxAudioSeconds: params.maxAudioSeconds,
         timeBudgetMs: effectiveTimeBudgetMs,
         excludeRecentMinutes: params.excludeRecentMinutes,

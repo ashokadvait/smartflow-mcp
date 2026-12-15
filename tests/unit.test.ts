@@ -22,7 +22,10 @@ import { formatForSmartfloQuery, getDayBoundsUtc, parseSmartfloTimestamp, valida
 import { decryptSecret, encryptSecret, hashPhone, maskPhone, redactParameters } from "../src/utils/pii.js";
 import { generateRawApiKey, hashApiKey, normalizeSlug, toSafeAccountSummary } from "../src/services/account.service.js";
 import { buildDateChunks, interleaveFairlyByTenant } from "../src/services/backfill.service.js";
-import { classifyRateLimitError } from "../src/services/quota.service.js";
+import {
+  canAnalyzeWithTokenReserve,
+  classifyRateLimitError,
+} from "../src/services/quota.service.js";
 
 describe("Date & Timezone utilities", () => {
   it("parses Smartflo IST timestamp to exact UTC Date", () => {
@@ -623,6 +626,50 @@ describe("MyOperator mappers, webhooks & recording URL validation", () => {
     ).toBe("myop-bucket.s3.ap-south-1.amazonaws.com");
     expect(() => validateRecordingUrl("http://recordings.myoperator.co/file.mp3")).toThrow();
     expect(() => validateRecordingUrl("https://evil.example.com/file.mp3")).toThrow();
+  });
+});
+
+describe("Analysis token reserve for live vs historical calls", () => {
+  it("allows live calls to use reserved tokens, while stopping historical calls at the reserve", () => {
+    // 190k limit, 120k live reserve, 4k per analysis -> 70k available for old calls
+    expect(
+      canAnalyzeWithTokenReserve({
+        remainingAnalysisTokens: 124000,
+        estimatedTokensPerAnalysis: 4000,
+        liveReserveTokens: 120000,
+        isLiveCall: false,
+      })
+    ).toBe(true);
+
+    // At 122k remaining, consuming 4k would dip below 120k reserve -> blocked for old calls
+    expect(
+      canAnalyzeWithTokenReserve({
+        remainingAnalysisTokens: 122000,
+        estimatedTokensPerAnalysis: 4000,
+        liveReserveTokens: 120000,
+        isLiveCall: false,
+      })
+    ).toBe(false);
+
+    // Live calls can still use the reserved 120k pool down to 4k remaining
+    expect(
+      canAnalyzeWithTokenReserve({
+        remainingAnalysisTokens: 122000,
+        estimatedTokensPerAnalysis: 4000,
+        liveReserveTokens: 120000,
+        isLiveCall: true,
+      })
+    ).toBe(true);
+
+    // Neither live nor historical can run when fewer than 1 call's tokens remain
+    expect(
+      canAnalyzeWithTokenReserve({
+        remainingAnalysisTokens: 3500,
+        estimatedTokensPerAnalysis: 4000,
+        liveReserveTokens: 120000,
+        isLiveCall: true,
+      })
+    ).toBe(false);
   });
 });
 

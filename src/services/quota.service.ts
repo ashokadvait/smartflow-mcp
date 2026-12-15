@@ -8,6 +8,9 @@ export interface QuotaLimits {
   dailyAudioSeconds: number;
   hourlyAudioSeconds: number;
   dailyAnalyses: number;
+  dailyAnalysisTokens: number;
+  estimatedTokensPerAnalysis: number;
+  liveReserveAnalysisTokens: number;
 }
 
 export interface DailyQuotaStatus {
@@ -32,6 +35,14 @@ export interface DailyQuotaStatus {
     limit: number;
     remaining: number;
   };
+  analysisTokens: {
+    used: number;
+    limit: number;
+    remaining: number;
+    estimatedPerAnalysis: number;
+    liveReserve: number;
+    availableForBackfill: number;
+  };
   canTranscribe: boolean;
   canAnalyze: boolean;
   blockedReason: string | null;
@@ -43,6 +54,11 @@ export function getDefaultQuotaLimits(overrides?: Partial<QuotaLimits>): QuotaLi
     dailyAudioSeconds: overrides?.dailyAudioSeconds ?? env.DAILY_TRANSCRIPTION_AUDIO_SECONDS_LIMIT,
     hourlyAudioSeconds: overrides?.hourlyAudioSeconds ?? env.HOURLY_TRANSCRIPTION_AUDIO_SECONDS_LIMIT,
     dailyAnalyses: overrides?.dailyAnalyses ?? env.DAILY_ANALYSIS_LIMIT,
+    dailyAnalysisTokens: overrides?.dailyAnalysisTokens ?? env.DAILY_ANALYSIS_TOKENS_LIMIT,
+    estimatedTokensPerAnalysis:
+      overrides?.estimatedTokensPerAnalysis ?? env.ESTIMATED_TOKENS_PER_ANALYSIS,
+    liveReserveAnalysisTokens:
+      overrides?.liveReserveAnalysisTokens ?? env.BACKFILL_LIVE_RESERVE_ANALYSIS_TOKENS,
   };
 }
 
@@ -80,12 +96,19 @@ export async function getDailyQuotaStatus(
   const audioSecondsDailyRemaining = Math.max(0, limits.dailyAudioSeconds - audioSecondsDailyUsed);
   const audioSecondsHourlyRemaining = Math.max(0, limits.hourlyAudioSeconds - audioSecondsHourlyUsed);
   const analysesRemaining = Math.max(0, limits.dailyAnalyses - analysesUsed);
+  const analysisTokensUsed = analysesUsed * limits.estimatedTokensPerAnalysis;
+  const analysisTokensRemaining = Math.max(0, limits.dailyAnalysisTokens - analysisTokensUsed);
+  const analysisTokensAvailableForBackfill = Math.max(
+    0,
+    analysisTokensRemaining - limits.liveReserveAnalysisTokens
+  );
 
   const canTranscribe =
     transcriptionsRemaining > 0 &&
     audioSecondsDailyRemaining > 0 &&
     audioSecondsHourlyRemaining > 0;
-  const canAnalyze = analysesRemaining > 0;
+  const canAnalyze =
+    analysesRemaining > 0 && analysisTokensRemaining >= limits.estimatedTokensPerAnalysis;
 
   let blockedReason: string | null = null;
   if (transcriptionsRemaining <= 0) {
@@ -96,6 +119,8 @@ export async function getDailyQuotaStatus(
     blockedReason = `Hourly transcription audio limit reached (${audioSecondsHourlyUsed}s/${limits.hourlyAudioSeconds}s).`;
   } else if (analysesRemaining <= 0) {
     blockedReason = `Daily analysis request limit reached (${analysesUsed}/${limits.dailyAnalyses}).`;
+  } else if (analysisTokensRemaining < limits.estimatedTokensPerAnalysis) {
+    blockedReason = `Daily analysis token limit reached (${analysisTokensUsed}/${limits.dailyAnalysisTokens} est. tokens).`;
   }
 
   return {
@@ -120,10 +145,39 @@ export async function getDailyQuotaStatus(
       limit: limits.dailyAnalyses,
       remaining: analysesRemaining,
     },
+    analysisTokens: {
+      used: analysisTokensUsed,
+      limit: limits.dailyAnalysisTokens,
+      remaining: analysisTokensRemaining,
+      estimatedPerAnalysis: limits.estimatedTokensPerAnalysis,
+      liveReserve: limits.liveReserveAnalysisTokens,
+      availableForBackfill: analysisTokensAvailableForBackfill,
+    },
     canTranscribe,
     canAnalyze,
     blockedReason,
   };
+}
+
+/**
+ * Determines whether a call is allowed to consume analysis tokens under the live/backfill split.
+ * - Live/daily calls (isLiveCall=true) can use the full daily token budget including the reserved pool.
+ * - Historical/old calls (isLiveCall=false) can only use tokens strictly above liveReserveTokens.
+ */
+export function canAnalyzeWithTokenReserve(params: {
+  remainingAnalysisTokens: number;
+  estimatedTokensPerAnalysis: number;
+  liveReserveTokens: number;
+  isLiveCall: boolean;
+}): boolean {
+  const { remainingAnalysisTokens, estimatedTokensPerAnalysis, liveReserveTokens, isLiveCall } = params;
+  if (remainingAnalysisTokens < estimatedTokensPerAnalysis) {
+    return false;
+  }
+  if (isLiveCall) {
+    return true;
+  }
+  return remainingAnalysisTokens - estimatedTokensPerAnalysis >= liveReserveTokens;
 }
 
 export type RateLimitKind = "none" | "minute_limit" | "hourly_limit" | "daily_limit";
