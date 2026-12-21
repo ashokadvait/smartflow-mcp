@@ -547,6 +547,7 @@
       <input type="date" id="datePicker" />
       <button id="refreshBtn" class="primary">Refresh</button>
       <button id="syncBtn">Sync Day</button>
+      <button id="sync6mBtn" style="display:none;" title="Fetch last 6 months of call data for the selected organization">Fetch 6M Data</button>
       <button id="enqueueBtn">Process Pending (All)</button>
       <button id="accountsBtn" style="display:none;" title="Manage Organizations &amp; Claude API Keys">Accounts &amp; Keys</button>
       <button id="keyBtn" title="Change API Key">API Key</button>
@@ -567,6 +568,16 @@
       <div id="statusBanner" class="banner">
         <span id="statusText">Loading SmartFlow analytics...</span>
         <span id="providerText"></span>
+      </div>
+
+      <div id="mainBackfillCard" class="card" style="display:none;margin-bottom:16px;border-color:var(--accent);">
+        <h2 style="font-size:0.92rem;margin-bottom:8px;">
+          <span id="mainBackfillTitle">Fetching Last 6 Months Data</span>
+          <button id="mainBackfillActionBtn" class="sm danger">Stop</button>
+        </h2>
+        <div id="mainBackfillStatus" class="muted" style="font-size:0.82rem;margin-bottom:6px;">Preparing 6-month backfill...</div>
+        <div class="progress" style="margin-top:4px;margin-bottom:8px;"><div id="mainBackfillBar" style="width:0%"></div></div>
+        <div id="mainBackfillStats" class="muted" style="font-size:0.8rem;"></div>
       </div>
 
       <section class="grid-kpi">
@@ -1007,6 +1018,17 @@
           pill.style.display = "inline-flex";
         }
       }
+      updateHeaderBackfillButton();
+    }
+
+    function updateHeaderBackfillButton() {
+      const btn = document.getElementById("sync6mBtn");
+      if (!btn) return;
+      const selected = getSelectedAccount();
+      const acc = knownAccounts.find((a) => a.slug === selected || a.id === selected);
+      const hasAuth = acc ? (acc.hasCredentials ?? acc.hasSmartfloCredentials) : false;
+      const needsBackfill = Boolean(acc && acc.active && hasAuth && !acc.hasSixMonthData);
+      btn.style.display = needsBackfill ? "inline-block" : "none";
     }
 
     let hasLoadedDashboard = false;
@@ -1515,6 +1537,7 @@
 
     document.getElementById("accountSwitcher").addEventListener("change", (ev) => {
       setSelectedAccount(ev.target.value);
+      updateHeaderBackfillButton();
       document.getElementById("departmentFilter").value = "";
       clearCrossFilter(true);
     });
@@ -1551,20 +1574,25 @@
       });
       const postBtn = document.getElementById("postCreateBackfillBtn");
       if (postBtn) postBtn.disabled = disabled;
+      const headerBtn = document.getElementById("sync6mBtn");
+      if (headerBtn) headerBtn.disabled = disabled;
     }
 
-    async function startOrgSixMonthBackfill(slug, orgName) {
+    async function startOrgSixMonthBackfill(slug, orgName, target = "modal") {
       if (orgBackfillRunning) {
-        showAccountsMsg("A 6-month data fetch is already running. Stop it first before starting another.", true);
+        const msg = "A 6-month data fetch is already running. Stop it first before starting another.";
+        if (target === "main") setBanner(msg, true);
+        else showAccountsMsg(msg, true);
         return;
       }
 
-      const card = document.getElementById("orgBackfillCard");
-      const titleEl = document.getElementById("orgBackfillTitle");
-      const statusEl = document.getElementById("orgBackfillStatus");
-      const barEl = document.getElementById("orgBackfillBar");
-      const statsEl = document.getElementById("orgBackfillStats");
-      const actionBtn = document.getElementById("orgBackfillActionBtn");
+      const prefix = target === "main" ? "mainBackfill" : "orgBackfill";
+      const card = document.getElementById(`${prefix}Card`);
+      const titleEl = document.getElementById(`${prefix}Title`);
+      const statusEl = document.getElementById(`${prefix}Status`);
+      const barEl = document.getElementById(`${prefix}Bar`);
+      const statsEl = document.getElementById(`${prefix}Stats`);
+      const actionBtn = document.getElementById(`${prefix}ActionBtn`);
 
       const chunks = buildBackfillDateChunks(183, 7);
       orgBackfillRunning = true;
@@ -1639,6 +1667,10 @@
           statusEl.textContent = `Completed 6-month import for ${orgName}! (${chunksDone} chunks processed; recordings are ready for transcription/analysis.)`;
         }
 
+        await loadAccountsContext();
+        if (document.getElementById("accountsModal").classList.contains("open")) {
+          await refreshAccountsModal();
+        }
         if (getSelectedAccount() === slug) {
           loadDashboard();
         }
@@ -1661,6 +1693,16 @@
         ev.target.textContent = "Stopping...";
       } else {
         document.getElementById("orgBackfillCard").style.display = "none";
+      }
+    });
+
+    document.getElementById("mainBackfillActionBtn").addEventListener("click", (ev) => {
+      if (orgBackfillRunning) {
+        orgBackfillCancelRequested = true;
+        ev.target.disabled = true;
+        ev.target.textContent = "Stopping...";
+      } else {
+        document.getElementById("mainBackfillCard").style.display = "none";
       }
     });
 
@@ -1757,6 +1799,9 @@
                 ? `/api/v1/webhooks/myoperator/${encodeURIComponent(slug)}`
                 : `/api/v1/webhooks/smartflow/${encodeURIComponent(slug)}`;
               const hasAuth = a.hasCredentials ?? a.hasSmartfloCredentials;
+              const backfillBtnHtml = a.hasSixMonthData
+                ? `<button class="sm" disabled title="Historical data already synced${a.oldestCallAt ? ` (since ${escapeHtml(a.oldestCallAt.slice(0, 10))})` : ""}">6M Synced</button>`
+                : `<button class="sm" data-backfill-org="${escapeHtml(slug)}" data-org-name="${escapeHtml(a.name)}" ${!hasAuth || !a.active || orgBackfillRunning ? "disabled" : ""} title="${!hasAuth || !a.active ? "Activate org and configure credentials first" : "Fetch last 6 months of call data"}">Fetch 6M Data</button>`;
               return `
                 <tr>
                   <td><b>${escapeHtml(a.name)}</b></td>
@@ -1768,7 +1813,7 @@
                     <button class="sm" data-switch-org="${escapeHtml(slug)}">Switch</button>
                     <button class="sm" data-edit-org="${escapeHtml(a.id)}">Edit</button>
                     <button class="sm" data-test-org="${escapeHtml(a.id)}" data-org-name="${escapeHtml(a.name)}">Test</button>
-                    <button class="sm" data-backfill-org="${escapeHtml(slug)}" data-org-name="${escapeHtml(a.name)}" ${!hasAuth || !a.active || orgBackfillRunning ? "disabled" : ""} title="${!hasAuth || !a.active ? "Activate org and configure credentials first" : "Fetch last 6 months of call data"}">Fetch 6M Data</button>
+                    ${backfillBtnHtml}
                     <button class="sm" data-copy-webhook="${escapeHtml(webhookPath)}">Webhook URL</button>
                     ${keyBtnHtml}
                   </td>
@@ -1781,6 +1826,7 @@
         btn.addEventListener("click", () => {
           setSelectedAccount(btn.dataset.switchOrg);
           document.getElementById("accountSwitcher").value = btn.dataset.switchOrg;
+          updateHeaderBackfillButton();
           document.getElementById("accountsModal").classList.remove("open");
           document.getElementById("departmentFilter").value = "";
           clearCrossFilter(true);
@@ -2306,6 +2352,17 @@
         btn.disabled = false;
         btn.textContent = "Sync Day";
       }
+    });
+
+    document.getElementById("sync6mBtn").addEventListener("click", () => {
+      const slug = getSelectedAccount();
+      if (!slug) {
+        setBanner("Select an organization first before fetching 6-month data.", true);
+        return;
+      }
+      const match = knownAccounts.find((a) => a.slug === slug || a.id === slug);
+      const orgName = match ? match.name : slug;
+      startOrgSixMonthBackfill(slug, orgName, "main");
     });
 
     document.getElementById("enqueueBtn").addEventListener("click", (ev) => {

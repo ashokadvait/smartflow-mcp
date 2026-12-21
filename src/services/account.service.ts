@@ -1,8 +1,8 @@
 import crypto from "node:crypto";
-import { and, desc, eq, ilike, or } from "drizzle-orm";
+import { and, desc, eq, ilike, inArray, or, sql } from "drizzle-orm";
 import { env } from "../config/env.js";
 import { db, getOrCreateDefaultTenant } from "../db/client.js";
-import { apiKeys, tenants } from "../db/schema/index.js";
+import { apiKeys, calls, syncLogs, tenants } from "../db/schema/index.js";
 import { MyOperatorClient } from "../integrations/myoperator/client.js";
 import { SmartFlowAuthManager } from "../integrations/smartflow/auth.js";
 import { SmartFlowClient } from "../integrations/smartflow/client.js";
@@ -33,6 +33,8 @@ export interface SafeAccountSummary {
   hasMyoperatorCredentials: boolean;
   hasCredentials: boolean;
   hasWebhookSecret: boolean;
+  hasSixMonthData?: boolean;
+  oldestCallAt?: string | null;
   createdAt: Date;
   updatedAt: Date;
 }
@@ -266,6 +268,64 @@ export async function resolveTenantForContext(
   return rows[0];
 }
 
+async function enrichAccountsWithHistoryStatus(
+  summaries: SafeAccountSummary[]
+): Promise<SafeAccountSummary[]> {
+  if (summaries.length === 0) return summaries;
+  const tenantIds = summaries.map((s) => s.id);
+  const nowMs = Date.now();
+  const historicalCallCutoffMs = nowMs - 30 * 24 * 60 * 60 * 1000;
+  const backfillCutoffMs = nowMs - 150 * 24 * 60 * 60 * 1000;
+
+  const [callStats, backfillStats] = await Promise.all([
+    db
+      .select({
+        tenantId: calls.tenantId,
+        oldestCallAt: sql<Date | null>`min(${calls.startedAt})`,
+      })
+      .from(calls)
+      .where(inArray(calls.tenantId, tenantIds))
+      .groupBy(calls.tenantId),
+    db
+      .select({
+        tenantId: syncLogs.tenantId,
+        oldestBackfillFrom: sql<Date | null>`min(${syncLogs.rangeFrom})`,
+      })
+      .from(syncLogs)
+      .where(
+        and(
+          inArray(syncLogs.tenantId, tenantIds),
+          eq(syncLogs.syncType, "backfill"),
+          eq(syncLogs.status, "success")
+        )
+      )
+      .groupBy(syncLogs.tenantId),
+  ]);
+
+  const oldestCallByTenant = new Map<string, Date>();
+  for (const r of callStats) {
+    if (r.oldestCallAt) oldestCallByTenant.set(r.tenantId, new Date(r.oldestCallAt));
+  }
+  const oldestBackfillByTenant = new Map<string, Date>();
+  for (const r of backfillStats) {
+    if (r.oldestBackfillFrom) oldestBackfillByTenant.set(r.tenantId, new Date(r.oldestBackfillFrom));
+  }
+
+  return summaries.map((s) => {
+    const oldestCall = oldestCallByTenant.get(s.id) ?? null;
+    const oldestBackfill = oldestBackfillByTenant.get(s.id) ?? null;
+    const hasSixMonthData = Boolean(
+      (oldestCall && oldestCall.getTime() <= historicalCallCutoffMs) ||
+        (oldestBackfill && oldestBackfill.getTime() <= backfillCutoffMs)
+    );
+    return {
+      ...s,
+      hasSixMonthData,
+      oldestCallAt: oldestCall ? oldestCall.toISOString() : null,
+    };
+  });
+}
+
 export async function listAccessibleAccounts(auth: AuthContext): Promise<SafeAccountSummary[]> {
   if (auth.role === "tenant") {
     if (!auth.tenantId) return [];
@@ -274,7 +334,7 @@ export async function listAccessibleAccounts(auth: AuthContext): Promise<SafeAcc
       .from(tenants)
       .where(and(eq(tenants.id, auth.tenantId), eq(tenants.active, true)))
       .limit(1);
-    return rows.map(toSafeAccountSummary);
+    return enrichAccountsWithHistoryStatus(rows.map(toSafeAccountSummary));
   }
 
   const rows = await db
@@ -282,12 +342,12 @@ export async function listAccessibleAccounts(auth: AuthContext): Promise<SafeAcc
     .from(tenants)
     .where(eq(tenants.active, true))
     .orderBy(tenants.name);
-  return rows.map(toSafeAccountSummary);
+  return enrichAccountsWithHistoryStatus(rows.map(toSafeAccountSummary));
 }
 
 export async function listAllAccounts(): Promise<SafeAccountSummary[]> {
   const rows = await db.select().from(tenants).orderBy(tenants.name);
-  return rows.map(toSafeAccountSummary);
+  return enrichAccountsWithHistoryStatus(rows.map(toSafeAccountSummary));
 }
 
 export async function createAccount(input: {
