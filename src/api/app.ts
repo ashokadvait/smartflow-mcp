@@ -344,6 +344,8 @@ export function buildApp() {
         account: z.string().max(120).optional(),
         from: z.string().datetime({ offset: true }),
         to: z.string().datetime({ offset: true }),
+        syncType: z.enum(["manual", "backfill"]).default("manual"),
+        syncAgentsFirst: z.boolean().default(true),
       })
       .parse(req.body);
     const tenant = await resolveTenantForContext(
@@ -351,7 +353,13 @@ export function buildApp() {
       body.account ?? extractRequestedAccount(req)
     );
     const range = validateDateRange(body.from, body.to, 31);
-    return syncCallsWindow({ tenantId: tenant.id, from: range.from, to: range.to, syncType: "manual" });
+    return syncCallsWindow({
+      tenantId: tenant.id,
+      from: range.from,
+      to: range.to,
+      syncType: body.syncType,
+      syncAgentsFirst: body.syncAgentsFirst,
+    });
   });
 
   // Daily report (supports ?insights=true for full report with AI insights)

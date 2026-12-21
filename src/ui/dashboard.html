@@ -693,6 +693,16 @@
       <div id="accountsMsg" class="banner" style="display:none;margin-bottom:12px;"></div>
       <div id="newKeyReveal" class="key-reveal" style="display:none;"></div>
 
+      <div id="orgBackfillCard" class="card" style="display:none;margin-bottom:14px;background:var(--surface-2);border-color:var(--accent);">
+        <h2 style="font-size:0.92rem;margin-bottom:8px;">
+          <span id="orgBackfillTitle">Fetching Last 6 Months Data</span>
+          <button id="orgBackfillActionBtn" class="sm danger">Stop</button>
+        </h2>
+        <div id="orgBackfillStatus" class="muted" style="font-size:0.82rem;margin-bottom:6px;">Preparing 6-month backfill...</div>
+        <div class="progress" style="margin-top:4px;margin-bottom:8px;"><div id="orgBackfillBar" style="width:0%"></div></div>
+        <div id="orgBackfillStats" class="muted" style="font-size:0.8rem;"></div>
+      </div>
+
       <div id="editOrgCard" class="card" style="display:none;margin-bottom:14px;background:var(--surface-2);border-color:var(--accent);">
         <h2 style="font-size:0.92rem;margin-bottom:10px;">
           <span>Edit Organization</span>
@@ -1512,6 +1522,148 @@
     // =========================================================================
     // Admin Multi-Account & Claude API Keys Modal
     // =========================================================================
+    let orgBackfillRunning = false;
+    let orgBackfillCancelRequested = false;
+
+    function buildBackfillDateChunks(days = 183, chunkDays = 7) {
+      const to = new Date();
+      const from = new Date(to.getTime() - days * 24 * 60 * 60 * 1000);
+      const stepMs = Math.max(1, chunkDays) * 24 * 60 * 60 * 1000;
+      const chunks = [];
+      let cursor = from.getTime();
+      const end = to.getTime();
+      while (cursor < end) {
+        const next = Math.min(cursor + stepMs, end);
+        chunks.push({ from: new Date(cursor), to: new Date(next) });
+        cursor = next;
+      }
+      return chunks.reverse(); // newest -> oldest
+    }
+
+    function setBackfillButtonsDisabled(disabled) {
+      document.querySelectorAll("button[data-backfill-org]").forEach((b) => {
+        if (disabled) {
+          b.disabled = true;
+        } else {
+          // Only re-enable buttons that aren't permanently disabled due to missing auth/inactive
+          if (!b.title.includes("Activate org")) b.disabled = false;
+        }
+      });
+      const postBtn = document.getElementById("postCreateBackfillBtn");
+      if (postBtn) postBtn.disabled = disabled;
+    }
+
+    async function startOrgSixMonthBackfill(slug, orgName) {
+      if (orgBackfillRunning) {
+        showAccountsMsg("A 6-month data fetch is already running. Stop it first before starting another.", true);
+        return;
+      }
+
+      const card = document.getElementById("orgBackfillCard");
+      const titleEl = document.getElementById("orgBackfillTitle");
+      const statusEl = document.getElementById("orgBackfillStatus");
+      const barEl = document.getElementById("orgBackfillBar");
+      const statsEl = document.getElementById("orgBackfillStats");
+      const actionBtn = document.getElementById("orgBackfillActionBtn");
+
+      const chunks = buildBackfillDateChunks(183, 7);
+      orgBackfillRunning = true;
+      orgBackfillCancelRequested = false;
+      setBackfillButtonsDisabled(true);
+
+      card.style.display = "block";
+      titleEl.textContent = `Fetching Last 6 Months — ${orgName} (${slug})`;
+      actionBtn.textContent = "Stop";
+      actionBtn.disabled = false;
+      actionBtn.className = "sm danger";
+      barEl.style.width = "0%";
+      statusEl.textContent = `Starting 6-month import (${chunks.length} weekly chunks, newest → oldest)...`;
+      statsEl.textContent = "Fetched: 0 · New: 0 · Updated: 0 · Recordings: 0 · Failed chunks: 0";
+      card.scrollIntoView({ behavior: "smooth", block: "nearest" });
+
+      let totalFetched = 0;
+      let totalNew = 0;
+      let totalUpdated = 0;
+      let totalRecs = 0;
+      let chunksDone = 0;
+      let chunksFailed = 0;
+      let lastError = "";
+
+      try {
+        for (let i = 0; i < chunks.length; i++) {
+          if (orgBackfillCancelRequested) break;
+          const chunk = chunks[i];
+          const fromLabel = chunk.from.toISOString().slice(0, 10);
+          const toLabel = chunk.to.toISOString().slice(0, 10);
+          statusEl.textContent = `Chunk ${i + 1} / ${chunks.length} · Syncing ${fromLabel} → ${toLabel}...`;
+
+          try {
+            const res = await apiFetch("/api/v1/sync/calls", {
+              method: "POST",
+              skipAccountHeader: true,
+              body: JSON.stringify({
+                account: slug,
+                from: chunk.from.toISOString(),
+                to: chunk.to.toISOString(),
+                syncType: "backfill",
+                syncAgentsFirst: i === 0,
+              }),
+            });
+            totalFetched += res.callsFetched || 0;
+            totalNew += res.newCalls || 0;
+            totalUpdated += res.updatedCalls || 0;
+            totalRecs += res.recordingUrlsFound || 0;
+          } catch (err) {
+            if (err.message === "Unauthorized") {
+              throw err;
+            }
+            chunksFailed += 1;
+            lastError = err.message;
+          }
+
+          chunksDone += 1;
+          const pct = Math.round((chunksDone / chunks.length) * 100);
+          barEl.style.width = `${pct}%`;
+          statsEl.innerHTML =
+            `Fetched: <b style="color:var(--text)">${totalFetched.toLocaleString()}</b> · ` +
+            `New: <b style="color:var(--green)">${totalNew.toLocaleString()}</b> · ` +
+            `Updated: <b style="color:var(--text)">${totalUpdated.toLocaleString()}</b> · ` +
+            `Recordings: <b style="color:var(--accent)">${totalRecs.toLocaleString()}</b> · ` +
+            `Failed chunks: <b style="color:${chunksFailed > 0 ? "var(--red)" : "var(--muted)"}">${chunksFailed}</b>` +
+            (lastError ? `<div style="margin-top:4px;color:#fca5a5;">Last chunk error: ${escapeHtml(lastError)}</div>` : "");
+        }
+
+        if (orgBackfillCancelRequested) {
+          statusEl.textContent = `Stopped at chunk ${chunksDone} / ${chunks.length}. Already imported calls are saved.`;
+        } else {
+          statusEl.textContent = `Completed 6-month import for ${orgName}! (${chunksDone} chunks processed; recordings are ready for transcription/analysis.)`;
+        }
+
+        if (getSelectedAccount() === slug) {
+          loadDashboard();
+        }
+      } catch (err) {
+        statusEl.textContent = `Backfill aborted: ${err.message}`;
+      } finally {
+        orgBackfillRunning = false;
+        orgBackfillCancelRequested = false;
+        actionBtn.textContent = "Dismiss";
+        actionBtn.disabled = false;
+        actionBtn.className = "sm";
+        setBackfillButtonsDisabled(false);
+      }
+    }
+
+    document.getElementById("orgBackfillActionBtn").addEventListener("click", (ev) => {
+      if (orgBackfillRunning) {
+        orgBackfillCancelRequested = true;
+        ev.target.disabled = true;
+        ev.target.textContent = "Stopping...";
+      } else {
+        document.getElementById("orgBackfillCard").style.display = "none";
+      }
+    });
+
     function showAccountsMsg(text, isError = false) {
       const el = document.getElementById("accountsMsg");
       if (!text) {
@@ -1616,6 +1768,7 @@
                     <button class="sm" data-switch-org="${escapeHtml(slug)}">Switch</button>
                     <button class="sm" data-edit-org="${escapeHtml(a.id)}">Edit</button>
                     <button class="sm" data-test-org="${escapeHtml(a.id)}" data-org-name="${escapeHtml(a.name)}">Test</button>
+                    <button class="sm" data-backfill-org="${escapeHtml(slug)}" data-org-name="${escapeHtml(a.name)}" ${!hasAuth || !a.active || orgBackfillRunning ? "disabled" : ""} title="${!hasAuth || !a.active ? "Activate org and configure credentials first" : "Fetch last 6 months of call data"}">Fetch 6M Data</button>
                     <button class="sm" data-copy-webhook="${escapeHtml(webhookPath)}">Webhook URL</button>
                     ${keyBtnHtml}
                   </td>
@@ -1653,6 +1806,14 @@
             btn.disabled = false;
             btn.textContent = "Test";
           }
+        });
+      });
+
+      document.querySelectorAll("button[data-backfill-org]").forEach((btn) => {
+        btn.addEventListener("click", () => {
+          const slug = btn.dataset.backfillOrg;
+          const orgName = btn.dataset.orgName || slug;
+          startOrgSixMonthBackfill(slug, orgName);
         });
       });
 
@@ -1963,7 +2124,17 @@
         document.getElementById("newOrgMyOpToken").value = "";
         document.getElementById("newOrgMyOpCompanyId").value = "";
         document.getElementById("newOrgMyOpWebhookSecret").value = "";
-        showAccountsMsg(`Added ${provider === "myoperator" ? "MyOperator" : "Smartflo"} organization "${created.name}" (${created.slug}). You can now switch to it or generate its Claude API key.`);
+        const createdSlug = created.slug || created.id;
+        const msgEl = document.getElementById("accountsMsg");
+        msgEl.style.display = "flex";
+        msgEl.className = "banner";
+        msgEl.innerHTML = `
+          <span>Added ${provider === "myoperator" ? "MyOperator" : "Smartflo"} organization <b>${escapeHtml(created.name)}</b> (<code>${escapeHtml(createdSlug)}</code>).</span>
+          <button id="postCreateBackfillBtn" class="sm primary">Fetch Last 6 Months Data</button>
+        `;
+        document.getElementById("postCreateBackfillBtn")?.addEventListener("click", () => {
+          startOrgSixMonthBackfill(createdSlug, created.name);
+        });
         await loadAccountsContext();
         await refreshAccountsModal();
       } catch (e) {
