@@ -35,7 +35,7 @@ export function createGroqAnalysisProvider(model = env.ANALYSIS_MODEL): Analysis
   return {
     name: "groq",
     model,
-    async generateStructured({ systemPrompt, userPrompt, schema }) {
+    async generateStructured({ systemPrompt, userPrompt, schema, onUsage }) {
       const callLlm = async (prompt: string) => {
         const res = await groq.chat.completions.create({
           model,
@@ -46,6 +46,15 @@ export function createGroqAnalysisProvider(model = env.ANALYSIS_MODEL): Analysis
             { role: "user", content: prompt },
           ],
         });
+        if (onUsage && res.usage) {
+          const promptTokens = res.usage.prompt_tokens ?? 0;
+          const completionTokens = res.usage.completion_tokens ?? 0;
+          onUsage({
+            promptTokens,
+            completionTokens,
+            totalTokens: res.usage.total_tokens ?? promptTokens + completionTokens,
+          });
+        }
         return res.choices[0]?.message?.content ?? "{}";
       };
 
@@ -68,7 +77,7 @@ export function createOpenAIAnalysisProvider(model = env.OPENAI_ANALYSIS_MODEL):
   return {
     name: "openai",
     model,
-    async generateStructured({ systemPrompt, userPrompt, schema }) {
+    async generateStructured({ systemPrompt, userPrompt, schema, onUsage }) {
       const callLlm = async (prompt: string) => {
         const res = await openai.chat.completions.create({
           model,
@@ -79,6 +88,15 @@ export function createOpenAIAnalysisProvider(model = env.OPENAI_ANALYSIS_MODEL):
             { role: "user", content: prompt },
           ],
         });
+        if (onUsage && res.usage) {
+          const promptTokens = res.usage.prompt_tokens ?? 0;
+          const completionTokens = res.usage.completion_tokens ?? 0;
+          onUsage({
+            promptTokens,
+            completionTokens,
+            totalTokens: res.usage.total_tokens ?? promptTokens + completionTokens,
+          });
+        }
         return res.choices[0]?.message?.content ?? "{}";
       };
 
@@ -101,7 +119,7 @@ export function createGeminiAnalysisProvider(model = env.GEMINI_ANALYSIS_MODEL):
   return {
     name: "gemini",
     model,
-    async generateStructured({ systemPrompt, userPrompt, schema }) {
+    async generateStructured({ systemPrompt, userPrompt, schema, onUsage }) {
       const callLlm = async (prompt: string) => {
         const res = await ai.models.generateContent({
           model,
@@ -112,6 +130,15 @@ export function createGeminiAnalysisProvider(model = env.GEMINI_ANALYSIS_MODEL):
             responseMimeType: "application/json",
           },
         });
+        if (onUsage && res.usageMetadata) {
+          const promptTokens = res.usageMetadata.promptTokenCount ?? 0;
+          const completionTokens = res.usageMetadata.candidatesTokenCount ?? 0;
+          onUsage({
+            promptTokens,
+            completionTokens,
+            totalTokens: res.usageMetadata.totalTokenCount ?? promptTokens + completionTokens,
+          });
+        }
         return res.text ?? "{}";
       };
 
@@ -131,7 +158,7 @@ export function createOllamaAnalysisProvider(model = env.OLLAMA_ANALYSIS_MODEL):
   return {
     name: "ollama",
     model,
-    async generateStructured({ systemPrompt, userPrompt, schema }) {
+    async generateStructured({ systemPrompt, userPrompt, schema, onUsage }) {
       const callLlm = async (prompt: string) => {
         const res = await fetch(`${baseUrl}/api/chat`, {
           method: "POST",
@@ -150,7 +177,20 @@ export function createOllamaAnalysisProvider(model = env.OLLAMA_ANALYSIS_MODEL):
         if (!res.ok) {
           throw new Error(`Ollama API error ${res.status}`);
         }
-        const body = (await res.json()) as { message?: { content?: string } };
+        const body = (await res.json()) as {
+          message?: { content?: string };
+          prompt_eval_count?: number;
+          eval_count?: number;
+        };
+        if (onUsage && (body.prompt_eval_count || body.eval_count)) {
+          const promptTokens = body.prompt_eval_count ?? 0;
+          const completionTokens = body.eval_count ?? 0;
+          onUsage({
+            promptTokens,
+            completionTokens,
+            totalTokens: promptTokens + completionTokens,
+          });
+        }
         return body.message?.content ?? "{}";
       };
 

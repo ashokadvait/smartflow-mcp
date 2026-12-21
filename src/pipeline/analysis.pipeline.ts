@@ -8,7 +8,7 @@ import {
   CALL_ANALYSIS_SYSTEM_PROMPT,
   RUBRIC_VERSION,
 } from "../prompts/call-analysis.prompt.js";
-import { getActiveAnalysisProvider } from "../providers/registry.js";
+import { getActiveAnalysisProvider, resolveFallbackAnalysisProvider } from "../providers/registry.js";
 import {
   calculateLeadPriorityScore,
   CallAnalysisSchema,
@@ -16,7 +16,7 @@ import {
   LEAD_SCORE_VERSION,
   type AnalysisProvider,
   type CallAnalysis,
-  type ProviderName,
+  type LlmTokenUsage,
 } from "../providers/types.js";
 import { PermanentJobError } from "../utils/errors.js";
 import { logger } from "../utils/logger.js";
@@ -60,15 +60,22 @@ export async function analyzeCallTranscript(
 
   let provider = options.provider ?? getActiveAnalysisProvider();
   let analysis: CallAnalysis;
+  const usage: LlmTokenUsage = { promptTokens: 0, completionTokens: 0, totalTokens: 0 };
+  const recordUsage = (u: LlmTokenUsage) => {
+    usage.promptTokens += u.promptTokens;
+    usage.completionTokens += u.completionTokens;
+    usage.totalTokens += u.totalTokens;
+  };
 
   try {
     analysis = await provider.generateStructured({
       systemPrompt: CALL_ANALYSIS_SYSTEM_PROMPT,
       userPrompt,
       schema: CallAnalysisSchema,
+      onUsage: recordUsage,
     });
   } catch (primaryErr) {
-    const fallbackName = env.ANALYSIS_FALLBACK_PROVIDER as ProviderName | "";
+    const fallbackName = resolveFallbackAnalysisProvider(provider.name);
     if (!fallbackName || fallbackName === provider.name || options.provider) {
       throw primaryErr;
     }
@@ -81,6 +88,7 @@ export async function analyzeCallTranscript(
       systemPrompt: CALL_ANALYSIS_SYSTEM_PROMPT,
       userPrompt,
       schema: CallAnalysisSchema,
+      onUsage: recordUsage,
     });
   }
 
@@ -105,6 +113,15 @@ export async function analyzeCallTranscript(
       analysisJson: {
         ...analysis,
         computedQualityScore: qualityScore,
+        ...(usage.totalTokens > 0
+          ? {
+              _usage: {
+                ...usage,
+                provider: provider.name,
+                model: provider.model,
+              },
+            }
+          : {}),
       },
     })
     .returning();

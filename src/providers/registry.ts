@@ -44,6 +44,21 @@ export function getActiveAnalysisProvider(overrideProvider?: ProviderName): Anal
   return factory(model);
 }
 
+export function resolveFallbackAnalysisProvider(primary: ProviderName): ProviderName | null {
+  const configured = env.ANALYSIS_FALLBACK_PROVIDER as ProviderName | "";
+  if (configured && configured !== primary) {
+    return configured;
+  }
+  // Free-tier resilience: auto-fallback between Groq and Gemini whenever both keys exist.
+  if (primary === "groq" && env.GEMINI_API_KEY) {
+    return "gemini";
+  }
+  if (primary === "gemini" && env.GROQ_API_KEY) {
+    return "groq";
+  }
+  return null;
+}
+
 export function getSafeProviderMetadata() {
   return {
     transcription: {
@@ -57,7 +72,7 @@ export function getSafeProviderMetadata() {
     analysis: {
       provider: env.ANALYSIS_PROVIDER,
       model: env.ANALYSIS_MODEL,
-      fallbackProvider: env.ANALYSIS_FALLBACK_PROVIDER || null,
+      fallbackProvider: resolveFallbackAnalysisProvider(env.ANALYSIS_PROVIDER),
       configured:
         env.ANALYSIS_PROVIDER === "groq"
           ? Boolean(env.GROQ_API_KEY)

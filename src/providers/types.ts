@@ -109,6 +109,12 @@ export const CallAnalysisSchema = z.object({
 
 export type CallAnalysis = z.infer<typeof CallAnalysisSchema>;
 
+export interface LlmTokenUsage {
+  promptTokens: number;
+  completionTokens: number;
+  totalTokens: number;
+}
+
 export interface AnalysisProvider {
   readonly name: ProviderName;
   readonly model: string;
@@ -116,6 +122,7 @@ export interface AnalysisProvider {
     systemPrompt: string;
     userPrompt: string;
     schema: z.ZodType<T, z.ZodTypeDef, unknown>;
+    onUsage?: (usage: LlmTokenUsage) => void;
   }): Promise<T>;
 }
 

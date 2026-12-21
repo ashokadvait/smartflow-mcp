@@ -93,7 +93,7 @@ export async function transcribeCallRecording(
     "Call transcribed and persisted"
   );
 
-  if (options.cleanupAudio ?? env.CLEANUP_AUDIO_AFTER_TRANSCRIPTION) {
+  if (options.cleanupAudio ?? (env.CLEANUP_AUDIO_AFTER_TRANSCRIPTION || Boolean(process.env.VERCEL))) {
     await fs.unlink(downloaded.filePath).catch(() => undefined);
   }
 

@@ -84,6 +84,7 @@ export async function getDailyQuotaStatus(
   const [anStats] = await db
     .select({
       count24h: sql<number>`count(*) filter (where ${callAnalyses.createdAt} >= ${since24h})::int`,
+      tokens24h: sql<number>`coalesce(sum(coalesce((${callAnalyses.analysisJson}->'_usage'->>'totalTokens')::int, ${limits.estimatedTokensPerAnalysis})) filter (where ${callAnalyses.createdAt} >= ${since24h}), 0)::int`,
     })
     .from(callAnalyses);
 
@@ -96,7 +97,7 @@ export async function getDailyQuotaStatus(
   const audioSecondsDailyRemaining = Math.max(0, limits.dailyAudioSeconds - audioSecondsDailyUsed);
   const audioSecondsHourlyRemaining = Math.max(0, limits.hourlyAudioSeconds - audioSecondsHourlyUsed);
   const analysesRemaining = Math.max(0, limits.dailyAnalyses - analysesUsed);
-  const analysisTokensUsed = analysesUsed * limits.estimatedTokensPerAnalysis;
+  const analysisTokensUsed = anStats?.tokens24h ?? analysesUsed * limits.estimatedTokensPerAnalysis;
   const analysisTokensRemaining = Math.max(0, limits.dailyAnalysisTokens - analysisTokensUsed);
   const analysisTokensAvailableForBackfill = Math.max(
     0,
